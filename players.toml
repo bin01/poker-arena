@@ -69,6 +69,7 @@ model = "gemini-4-neon-high"   # see `agy models`
 # empty home folder). Unofficial: OpenCode doesn't name the model that answered, publishes no limits, and changes
 # this list often. `effort` is the model's own variant, so the levels differ: DeepSeek low/high/max, Beam and
 # Flint low..max, Nemotron Super VL none..xhigh; MiMo and Nemotron Lightning have no levels (leave `effort` out).
+# Check each with `python -m poker_arena doctor <id>` first: a model that reaches for tools there will lose turns.
 [players.deepseek-v4-1-flash-free-high]
 label = "DeepSeek V4.1 Flash Free · High"
 backend = "opencode"

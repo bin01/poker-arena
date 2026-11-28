@@ -1048,6 +1048,7 @@ class OpenCodeCLI(Backend):
       OpenCode settings, MCP servers, sign-ins or API keys reach it (a paid model could not be billed);
     - `--standalone` gives it a private server, the process that runs tools, inside the same sandbox;
     - the agent denies by name every tool that touches files, the shell, the web or other agents (OPENCODE_DENY);
+      `execute` (OpenCode's Code Mode) has to stay, since denying it is refused like denying everything;
     - a turn that still tried a tool is rejected by the seat.
 
     Only free models are accepted. The game's system prompt is the agent's (`.opencode/agents/poker.md`), later
@@ -1106,7 +1107,13 @@ class OpenCodeCLI(Backend):
                '--model', self.model + (f'#{self.effort}' if self.effort else '')]
         if self.session:
             cmd += ['--session', self.session]
-        out = await self.run(cmd + self.extra_args + [text], cwd=seat, wrap=wrap, env=env)
+        try:
+            out = await self.run(cmd + self.extra_args + [text], cwd=seat, wrap=wrap, env=env)
+        except BackendError:   # opencode exits 1 on an error event: say what the event says
+            failed = self.parse((self.last_call.get('raw') or {}).get('stdout') or '')['failed']
+            if failed:
+                raise BackendError(f'opencode: {failed[:1500]}') from None
+            raise
         p = self.parse(out)
         self.session = p['session'] or self.session
         if p['failed']:

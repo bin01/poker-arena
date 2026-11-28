@@ -472,6 +472,7 @@ class TestOpenCode(OnPath):
         self.mode(be, 'limit')
         with self.assertRaises(BackendError) as cm:
             asyncio.run(be.send('hi'))
+        self.assertTrue(str(cm.exception).startswith('opencode: {"type": "provider.free-limit"'), str(cm.exception))
         raw = cm.exception.meta['failed_attempts'][0]['raw']
         said = limit_text(raw, str(cm.exception))
         self.assertTrue(RATE_LIMIT.search(said))
