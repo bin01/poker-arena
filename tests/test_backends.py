@@ -390,7 +390,7 @@ root = os.path.dirname(os.getcwd())
 assert os.environ['HOME'] == os.path.join(root, 'home') and os.path.isdir(os.environ['HOME'])
 agent = open('.opencode/agents/poker.md').read()                           # the system prompt is the agent's
 assert 'SYSTEM PROMPT' in agent and 'action: shell' in agent and 'action: "*"' not in agent
-assert 'SYSTEM PROMPT' not in args[-1]
+assert 'SYSTEM PROMPT' not in args[-1] and args[-2] == '--'              # a message may start with dashes
 sid = args[args.index('--session') + 1] if '--session' in args else 'ses_1'
 mode = os.environ.get('MODE') or (open(os.path.join(root, 'mode')).read() if os.path.exists(os.path.join(root, 'mode')) else '')
 def ev(t, **part):
@@ -440,9 +440,9 @@ class TestOpenCode(OnPath):
 
     def test_caged_launch_variant_and_resume(self):
         be = self.backend()
-        r1 = asyncio.run(be.send('first turn'))
+        r1 = asyncio.run(be.send('--- Hand 1: first turn'))
         said = json.loads(r1.text)
-        self.assertEqual(said, {'model': self.MODEL + '#high', 'resumed': False, 'said': 'first turn'})
+        self.assertEqual(said, {'model': self.MODEL + '#high', 'resumed': False, 'said': '--- Hand 1: first turn'[-20:]})
         self.assertEqual((be.session, r1.thinking, r1.meta['audit']), ('ses_1', 'thinking it over', 'verified'))
         self.assertEqual(r1.usage, {'input': 10, 'output': 2, 'reasoning': 3, 'cost': 0})
         self.assertEqual(r1.meta['identity_match'], 'unattested')    # opencode names no answering model

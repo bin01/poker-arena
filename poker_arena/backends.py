@@ -1108,7 +1108,7 @@ class OpenCodeCLI(Backend):
         if self.session:
             cmd += ['--session', self.session]
         try:
-            out = await self.run(cmd + self.extra_args + [text], cwd=seat, wrap=wrap, env=env)
+            out = await self.run(cmd + self.extra_args + ['--', text], cwd=seat, wrap=wrap, env=env)   # a turn can start with ---
         except BackendError:   # opencode exits 1 on an error event: say what the event says
             failed = self.parse((self.last_call.get('raw') or {}).get('stdout') or '')['failed']
             if failed:
