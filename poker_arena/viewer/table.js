@@ -248,7 +248,7 @@
         <div class="who"><div class="name">${s.name}${s.effort ? `<span class="effort">${s.effort}</span>` : ''}</div>
           <div class="sub"><span class="stack-amt"></span><span class="seat-act"></span><span class="seat-net"></span></div>
           <div class="made" title="Best hand so far from this seat's own cards and the board; viewers see both hands, each player saw only its own"></div></div>
-        <span class="hole"></span><span class="turn">to act</span></div>`;
+        <span class="hole"></span><span class="turn">to act</span><span class="won-tag" aria-hidden="true"></span></div>`;
     const top = seats.map((s, i) => i ? seat(s, i) : '').join('');
     return `<div class="ptable n${n} ${opts.compact ? 'compact' : ''}">
       <div class="seats-top">${top}</div>
@@ -276,6 +276,8 @@
       seat.classList.toggle('last-actor', snap.actor === i && snap.toAct !== i);
       seat.classList.toggle('folded', s.folded);
       seat.classList.toggle('winner', snap.done && s.won);
+      const tag = seat.querySelector('.won-tag');
+      if (tag) tag.textContent = snap.done && s.won ? ((snap.winners || []).length > 1 ? 'Splits the pot' : 'Wins the pot') : '';
       seat.classList.toggle('button', snap.button === i);
       seat.querySelector('.stack-amt').textContent = fmt(s.stack);
       const act = seat.querySelector('.seat-act');
