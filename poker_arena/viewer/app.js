@@ -99,10 +99,10 @@ function fileKey(s) {
   return Array.from(new TextEncoder().encode(s), b => /[A-Za-z0-9_-]/.test(String.fromCharCode(b))
     ? String.fromCharCode(b) : '~' + b.toString(16).toUpperCase().padStart(2, '0')).join('');
 }
-async function api(name, param) {
+async function api(name, param, extra = '') {
   let url;
   if (STATIC) url = `data/${name}${param ? '-' + fileKey(param[1]) : ''}.json`;
-  else url = `/api/${name}${param ? `?${param[0]}=${encodeURIComponent(param[1])}` : ''}`;
+  else url = `/api/${name}${param ? `?${param[0]}=${encodeURIComponent(param[1])}` : ''}${extra}`;
   const r = await fetch(url, { cache: 'no-store' });
   if (!r.ok) {
     let detail = '';
@@ -111,12 +111,47 @@ async function api(name, param) {
   }
   return r.json();
 }
+// A play without its events (the live server sends `episodes` instead); the deal on screen is read on its own
+// (`loadDeal`). Requests already on their way are shared, so a page that asks twice fetches once.
+const inflight = new Map();
+function once(key, make) {
+  if (!inflight.has(key)) inflight.set(key, make().finally(() => inflight.delete(key)));
+  return inflight.get(key);
+}
 async function loadMatch(id) {
   const hit = state.matches.get(id);
   if (hit && hit.result) return hit;  // finished matches don't change
-  const m = await api('match', ['id', id]);
-  state.matches.set(id, m);
-  return m;
+  return once('m|' + id, async () => {
+    const m = await api('match', ['id', id], '&lite=1');
+    if (!m.events) { m.events = {}; m.lite = true; }
+    if (hit && hit.lite) for (const [k, evs] of Object.entries(hit.events)) if (dealOver(m, k)) m.events[k] = evs;
+    if (!m.episodes) m.episodes = Object.keys(m.events).map(Number);
+    m.prior = (hit && hit.prior) || {};
+    state.matches.set(id, m);
+    return m;
+  });
+}
+const dealOver = (m, k) => !!m.result || m.hands.some(h => h.hand === Number(k));
+// The events of deal k of play m (and each seat's notes before it), unless they are here already, with any of
+// the deals in `also` not here yet in the same request. A deal still being played is read again each time; a
+// finished one once.
+async function loadDeal(m, id, k, also = []) {
+  const need = x => m && m.lite && x != null && x >= 0 && !(m.events[x] && dealOver(m, x));
+  if (!need(k)) return;
+  if (!m.episodes.includes(k)) { m.events[k] = []; return; }
+  const asked = state.dealsAsked || (state.dealsAsked = new Map());
+  const pending = asked.get(`${id}|${k}`);
+  if (pending) return pending;
+  const ks = [k, ...also.filter(x => x !== k && need(x) && m.episodes.includes(x) && !asked.has(`${id}|${x}`))];
+  const p = api('deal', ['id', id], `&hand=${ks.join(',')}`).then(d => {
+    for (const x of ks) {
+      const one = (d.deals || {})[x] || {};
+      m.events[x] = one.events || [];
+      m.prior[x] = one.notes_before || {};
+    }
+  }).finally(() => ks.forEach(x => asked.delete(`${id}|${x}`)));
+  ks.forEach(x => asked.set(`${id}|${x}`, p));
+  return p;
 }
 
 // ---- names: model first, reasoning level beside it ----------------------------------------------
@@ -241,7 +276,7 @@ async function route(opts = {}) {
       state.view = null;
       await renderPlanner(new URLSearchParams(query || ''));
     } else if (tab === 'matches') {
-      await renderMatches(parts[3] ? decodeURIComponent(parts.slice(3).join('/')) : '', new URLSearchParams(query || ''), soft);
+      await renderMatches(parts[3] ? decodeURIComponent(parts.slice(3).join('/')) : '', new URLSearchParams(query || ''), soft, !!opts.keep);
     } else {
       state.view = null;
       const y = window.scrollY;
@@ -423,6 +458,18 @@ const voidReason = (d, reg = state.rt && state.rt.registration) => (reg && reg.s
 
 // The headline for one group of players as one calm strip: who leads, by how much, and one badge saying
 // whether that is decided. The full reasoning sits in the badge's tooltip and the methodology drawer.
+// What needs attention about a group's headline, each as a chip of its own.
+function stripWarnings(rt, g, first, who, p, ineligible, misfit) {
+  const warn = [];
+  const drifts = g.pairings.filter(x => Core.driftQualified(x)).length;
+  if (drifts && !g.drift_leader) warn.push(chip(`${drifts} shifted mid-run`, 'warn', 'Matchups where the score changed sharply between early and late hands: not counted as a confirmed win.'));
+  if (p) warn.push(identityChip(rt, isBot(who) ? (g.players || []).map(pid) : [who], !!(p.identity_qualified || g.identity_qualified)));
+  if (ineligible) warn.push(chip(`${ineligible} disqualified`, 'bad', 'Matchups excluded from official verdicts (wrong model, audit issue, or code change): see Matchups.'));
+  const wrong = first && rt.audit && rt.audit.totals && rt.audit.totals.identity && rt.audit.totals.identity.mismatch;
+  if (wrong) warn.push(chip(`wrong model on ${plural(wrong, 'call')}`, 'bad', 'A provider returned a different model than requested: see Audit & call logs.'));
+  if (misfit) warn.push(chip('check Matchups directly', 'quiet', 'Some head-to-head results differ from what the overall leaderboard predicts: read the Matchups list directly.'));
+  return warn.filter(Boolean);
+}
 function leaderStrip(rt, g, multi, first = true) {
   const by = Object.fromEntries(rt.players.map(p => [p.player, p]));
   const n = g.ranked.length;
@@ -476,22 +523,14 @@ function leaderStrip(rt, g, multi, first = true) {
     else why = `Not decided${over ? '' : ' yet'}: ${decided} of ${plural(g.pairings.length, 'matchup')} ${decided === 1 ? 'has' : 'have'} a confirmed winner${over ? '' : ', and play continues'}.`;
   }
   if (!descriptive && rt.track !== 'adaptation' && g.pairings.length) why += ` ${decided} of ${plural(g.pairings.length, 'matchup')} decided.`;
-  // only what needs attention gets a chip of its own
-  const warn = [];
-  const drifts = g.pairings.filter(x => Core.driftQualified(x)).length;
-  if (drifts && !g.drift_leader) warn.push(chip(`${drifts} shifted mid-run`, 'warn', 'Matchups where the score changed sharply between early and late hands: not counted as a confirmed win.'));
-  if (p) warn.push(identityChip(rt, isBot(who) ? (g.players || []).map(pid) : [who], !!(p.identity_qualified || g.identity_qualified)));
-  if (ineligible) warn.push(chip(`${ineligible} disqualified`, 'bad', 'Matchups excluded from official verdicts (wrong model, audit issue, or code change): see Matchups.'));
-  const wrong = first && rt.audit && rt.audit.totals && rt.audit.totals.identity && rt.audit.totals.identity.mismatch;
-  if (wrong) warn.push(chip(`wrong model on ${plural(wrong, 'call')}`, 'bad', 'A provider returned a different model than requested: see Audit & call logs.'));
-  if (misfit) warn.push(chip('check Matchups directly', 'quiet', 'Some head-to-head results differ from what the overall leaderboard predicts: read the Matchups list directly.'));
+  const warn = stripWarnings(rt, g, first, who, p, ineligible, misfit);
   const lead = p ? `${monogram(who, 'lg')}<span class="ls-text"><span class="ls-name">${name(who)}</span>
       <span class="ls-what">${g.leader ? 'leads' : tone === 'drift' ? 'was ahead' : 'leads'} at <b class="${cls(p.strength)}" title="${esc(STRENGTH_TIP)}">${fmtStrength(p.strength)} bb/100</b>${p.net_bb != null ? `<span class="ls-net"> · <b class="${cls(p.net_bb)}">${moneySigned(p.net_bb)}</b> net</span>` : ''}</span></span>`
     : `<span class="ls-text"><span class="ls-what">${n < 2 ? 'Waiting for a second player\'s results' : 'Too close to call so far'}</span></span>`;
   return `<div class="leader-strip ${tone}">
     ${multi ? `<span class="ls-group">${esc(groupName(g))}</span>` : ''}
     <div class="ls-lead">${lead}</div>
-    <div class="ls-badges">${warn.filter(Boolean).join('')}<span class="ls-badge ${tone}" tabindex="0" title="${esc(why)}">${tone === 'decided' ? '<span class="decided-badge">Decided</span>winner' : esc(badge)}</span></div></div>`;
+    <div class="ls-badges">${warn.join('')}<span class="ls-badge ${tone}" tabindex="0" title="${esc(why)}">${tone === 'decided' ? '<span class="decided-badge">Decided</span>winner' : esc(badge)}</span></div></div>`;
 }
 
 function outcomes(rt) {
@@ -499,6 +538,246 @@ function outcomes(rt) {
   if (!gs.length) return '';
   const multi = rt.groups.filter(g => g.members.length).length > 1;
   return `<div class="outcomes">${gs.map((g, i) => leaderStrip(rt, g, multi, i === 0)).join('')}</div>`;
+}
+
+// ---- a two-player run, answered up front: who came out ahead, how much of it was luck, and how each played -----
+// The server works these out from the raw logs once and caches them (/api/report: results, luck-adjusted
+// results, deal-paired bootstrap ranges and where the money came from; /api/quality: what each decision cost
+// by the solver). Neither is awaited for long: the page renders without them and fills in when they arrive.
+const extraStore = { report: new Map(), quality: new Map() };
+const extraTimers = {};
+async function fetchExtra(kind, run) {
+  let raw;
+  try { raw = await api(kind, ['run', run]); } catch (e) { raw = { error: String(e.message || e) }; }
+  if (raw && raw.pending) return null;
+  extraStore[kind].set(run, raw);
+  return raw;
+}
+const onBoard = run => state.run === run && !state.page.split('/')[2];
+function extraLater(kind, run, delay) {
+  clearTimeout(extraTimers[kind]);
+  extraTimers[kind] = setTimeout(async () => {
+    if (!onBoard(run)) return;
+    const raw = await fetchExtra(kind, run);
+    if (!onBoard(run)) return;
+    if (!raw) { extraLater(kind, run, PENDING_POLL * 2); return; }
+    if (!state.replay?.playing) route({ soft: true });
+  }, delay);
+}
+// The report for this run, waiting briefly for a cached answer; null while the server is still computing it.
+async function huExtras(run) {
+  const get = kind => extraStore[kind].has(run) ? Promise.resolve(extraStore[kind].get(run))
+    : once(kind + '|' + run, () => fetchExtra(kind, run)).then(x => { if (!x) extraLater(kind, run, PENDING_POLL); return x; });
+  const [report, quality] = await Promise.all([get('report'), Promise.race([get('quality'), new Promise(r => setTimeout(() => r(undefined), 50))])]);
+  return { report, quality: quality === undefined ? extraStore.quality.get(run) ?? null : quality };
+}
+
+const watchDeal = (cid, k) => matchLink(`${state.run}/${cid}`, k);
+const bbRate = x => { if (x == null || !isFinite(x)) return '–'; const r = Math.round(x); return (r > 0 ? '+' : r < 0 ? '−' : '') + Math.abs(r).toLocaleString('en-US'); };
+const flipIv = (iv, up) => !iv ? null : up ? iv : [-iv[1], -iv[0]];
+const ivText = iv => iv ? `${bbRate(iv[0])} to ${bbRate(iv[1])}` : '';
+
+// One sentence that never calls an unplanned result decided: the luck-adjusted range decides the wording.
+function huVerdict(P, up, rp) {
+  const T = P.totals, ahead = up ? P.a : P.b, behind = up ? P.b : P.a;
+  const iv = flipIv(T.aivat_boot95, up);
+  const official = rp && rp.official && !['descriptive', 'unregistered'].includes(rp.verdict) ? verdict(rp, plain) : null;
+  const mean = Math.abs(T.aivat_bb100), need = mean > 0.5 && T.aivat_se ? Math.ceil(T.deals * (1.96 * T.aivat_se / mean) ** 2) : null;
+  const deals = plural(T.deals, 'deal');
+  let tone, text;
+  if (!T.net_chips && !T.aivat_bb100) { tone = 'open'; text = `Level after ${deals}.`; }
+  else if (iv && iv[0] > 0) {
+    tone = 'lean';
+    text = `With luck taken out, ${plain(ahead)} still comes out ahead, and the whole range is above zero: the better result in these hands.`;
+  } else if (iv && iv[1] < 0) {
+    tone = 'flip';
+    text = `${plain(ahead)} won the money, but with luck taken out ${plain(behind)} did better, and the whole range is below zero.`;
+  } else {
+    tone = 'open';
+    text = `Too close to call. With luck taken out, the range runs from ${ivText(iv)} bb/100, which includes zero${need ? `; telling apart an edge this size would take ${need > 100000 ? 'more than 100,000' : `roughly ${need.toLocaleString('en-US')}`} deals, not ${T.deals}` : ''}.`;
+  }
+  const status = official ? official.long
+    : 'This run had no pre-planned statistical test, so these numbers describe these hands; they are not an official verdict.';
+  return { tone, text, status, official: !!official };
+}
+
+function huResult(P, rp, bb) {
+  const T = P.totals, up = T.net_chips >= 0, ahead = up ? P.a : P.b;
+  const o = x => up ? x : -x;
+  const v = huVerdict(P, up, rp);
+  const cs = rp && (rp.ci_official || rp.cs);
+  const csIv = cs && (Array.isArray(cs) ? cs : cs.interval || null);
+  const csUp = csIv && (rp.a === P.a ? up : !up);
+  const csO = csIv && flipIv(csIv, csUp);
+  const wide = csO && csO[1] - csO[0] >= 2000;
+  const tile = (label, x, iv, tip, main = false) => `<div class="hu-tile ${main ? 'main' : ''}" title="${esc(tip)}">
+      <span class="hu-k">${label}</span><b class="${cls(x)}">${bbRate(x)}<small> bb/100</small></b>
+      <span class="hu-iv">${iv ? ivText(iv) : ''}</span></div>`;
+  const head = T.net_chips
+    ? `${monogram(ahead, 'lg')}<div><h2 class="hu-who">${name(ahead)} <span>finished</span> <b class="pos">${cash(Math.abs(T.net_chips), bb)}</b> <span>ahead</span></h2>
+       <p class="hu-sub">over ${plural(T.hands, 'hand')} (${plural(T.deals, 'deal')}, each played from both seats) against ${name(up ? P.b : P.a)}</p></div>`
+    : `<div><h2 class="hu-who">Level after ${plural(T.hands, 'hand')}</h2></div>`;
+  return `<section class="hu-result" data-bench="result" aria-labelledby="hu-h">
+    <div class="hu-head" id="hu-h">${head}</div>
+    <div class="hu-tiles">
+      ${tile('As played', o(T.raw_bb100), flipIv(T.raw_boot95, up), 'Big blinds won per 100 hands, as played.')}
+      ${tile('All-in adjusted', o(T.ev_bb100), flipIv(T.ev_boot95, up), 'All-in EV: when the money went in before the last card, each player is credited their chance of winning the pot instead of the actual result.')}
+      ${tile('Luck-adjusted (AIVAT)', o(T.aivat_bb100), flipIv(T.aivat_boot95, up), 'AIVAT: removes the luck of every card dealt, using a solver, so what is left is mostly the effect of the decisions. Unbiased, and much less noisy than the actual result.', true)}
+    </div>
+    <p class="hu-verdict ${v.tone}">${esc(v.text)}</p>
+    <p class="hu-status">${esc(v.status)}</p>
+    <details class="hu-how"><summary>How these numbers are worked out</summary><p class="hu-note">The small figures under each number are 95% bootstrap ranges over the ${T.deals} deals (both seats of a deal kept together), computed as if the number of deals had been fixed in advance.
+      ${csO ? `The anytime-valid range, which stays valid whenever play stops, is ${ivText(csO)} bb/100${wide ? ': far too wide to tell these two apart yet' : ''}.` : ''}
+      All-in adjusted credits each player their chance of winning whenever the money went in before the last card. AIVAT, computed with a solver, removes the luck of every card dealt, so what is left is mostly the effect of the decisions.</p></details>
+  </section>`;
+}
+
+// Cumulative result over the deals, as played and with luck removed, in the leader's orientation.
+function huGraph(P, bb) {
+  const up = P.totals.net_chips >= 0, o = x => up ? x : -x;
+  const rows = P.deals, n = rows.length;
+  if (n < 2) return '';
+  const series = [['raw', 2, 'As played'], ['aivat', 4, 'Luck-adjusted (AIVAT)'], ['ev', 3, 'All-in adjusted']].map(([k, j, label]) => {
+    let s = 0;
+    return { k, label, ys: [0, ...rows.map(r => (s += o(r[j])))] };
+  });
+  const all = series.flatMap(s => s.ys);
+  let lo = Math.min(0, ...all), hi = Math.max(0, ...all);
+  const pad = (hi - lo) * 0.06 || 1;
+  lo -= pad; hi += pad;
+  const W = 1000, H = 300, X = i => i / n * W, Y = y => (hi - y) / (hi - lo) * H;
+  const path = ys => ys.map((y, i) => `${i ? 'L' : 'M'}${X(i).toFixed(1)} ${Y(y).toFixed(1)}`).join('');
+  const end = s => s.ys[n];
+  const swings = rows.map((r, i) => ({ i, r, x: Math.abs(r[2]) })).sort((a, b) => b.x - a.x).slice(0, 5);
+  const label = (y, cls2) => `<span class="hu-y ${cls2}" style="top:${(Y(y) / H * 100).toFixed(1)}%">${signedCash(y, bb)}</span>`;
+  const leader = up ? P.a : P.b;
+  return `<section class="hu-graph" aria-labelledby="hu-g">
+    <div class="hu-sec-head"><h3 id="hu-g">${name(leader, { effort: false })}'s running total</h3>
+      <span class="hu-legend">${series.map(s => `<span class="lg lg-${s.k}"><i></i>${s.label} <b class="${cls(end(s))}">${signedCash(end(s), bb)}</b></span>`).join('')}</span></div>
+    <div class="hu-plot" data-n="${n}">
+      ${label(hi - pad, 'hy-hi')}${lo + pad < 0 && hi - pad > 0 ? label(0, 'hy-0') : ''}${label(lo + pad, 'hy-lo')}
+      <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Running total over ${n} deals: as played ${esc(signedCash(end(series[0]), bb))}, with luck removed ${esc(signedCash(end(series[1]), bb))}. Tap the graph to open a deal.">
+        <line class="hu-zero" x1="0" x2="${W}" y1="${Y(0)}" y2="${Y(0)}"/>
+        ${series.slice().reverse().map(s => `<path class="hu-line hu-${s.k}" d="${path(s.ys)}"/>`).join('')}
+        <line class="hu-cursor" x1="0" x2="0" y1="0" y2="${H}" hidden/>
+      </svg>
+    </div>
+    <p class="hu-read" aria-live="polite">Tap or hover the graph to see a deal; tap again to watch it.</p>
+    <details class="hu-swings"><summary>Biggest swings</summary><ol>${swings.map(({ i, r }) =>
+      `<li><a href="${watchDeal(P.conversations[r[0]].id, r[1])}">Deal ${r[1] + 1}</a>: <b class="${cls(o(r[2]))}">${signedCash(o(r[2]), bb)}</b> as played,
+        <span class="${cls(o(r[4]))}">${signedCash(o(r[4]), bb)}</span> with luck removed</li>`).join('')}</ol></details>
+  </section>`;
+}
+function bindHuGraph(P, bb) {
+  const box = $app.querySelector('.hu-plot');
+  if (!box) return;
+  const svg = box.querySelector('svg'), cur = svg.querySelector('.hu-cursor'), read = $app.querySelector('.hu-read');
+  const up = P.totals.net_chips >= 0, o = x => up ? x : -x, n = P.deals.length;
+  const cum = [];
+  P.deals.reduce((s, r, i) => (cum[i] = [s[0] + o(r[2]), s[1] + o(r[4])]), [0, 0]);
+  let at = -1;
+  const pick = e => {
+    const b = svg.getBoundingClientRect();
+    const i = Math.max(0, Math.min(n - 1, Math.floor((e.clientX - b.left) / b.width * n)));
+    if (i === at) return i;
+    at = i;
+    const r = P.deals[i];
+    cur.hidden = false;
+    cur.setAttribute('x1', (i + 0.5) / n * 1000);
+    cur.setAttribute('x2', (i + 0.5) / n * 1000);
+    read.innerHTML = `<b>Deal ${r[1] + 1}</b>: ${signedCash(o(r[2]), bb)} as played, ${signedCash(o(r[4]), bb)} with luck removed · running total ${signedCash(cum[i][0], bb)} / ${signedCash(cum[i][1], bb)} · <a href="${watchDeal(P.conversations[r[0]].id, r[1])}">watch</a>`;
+    return i;
+  };
+  svg.addEventListener('pointermove', pick);
+  svg.addEventListener('click', e => {
+    const was = at, i = pick(e);
+    if (e.pointerType === 'mouse' || was === i) location.hash = watchDeal(P.conversations[P.deals[i][0]].id, P.deals[i][1]).slice(1);
+  });
+}
+
+// How each model played: tendencies (with their counts) and what its decisions cost by the solver.
+function huPlay(P, raw, qual, bb) {
+  const ps = [P.a, P.b], other = p => p === P.a ? P.b : P.a;
+  const st = p => { const s = (raw.stats || {})[p] || {}; return (s.by_opponent || {})[other(p)] || s; };
+  const q = qual && !qual.error && (qual.pairings || []).find(x => x.a === P.a && x.b === P.b);
+  const tb = P.three_bet || {};
+  const cell = (n, of) => of ? `${Math.round(n / of * 100)}%<small class="nof">${n}/${of}</small>` : '<span class="dim">–</span>';
+  const rateRow = (k, label, tip) => `<tr><th scope="row" title="${esc(tip)}">${label}</th>${ps.map(p => {
+    const c = (st(p).counts || {})[k];
+    return `<td class="num">${c ? cell(c.n, c.of) : '<span class="dim">–</span>'}</td>`;
+  }).join('')}</tr>`;
+  const rows = [
+    rateRow('vpip', 'Plays preflop', STYLE_COLS[0][2]),
+    rateRow('pfr', 'Raises preflop', STYLE_COLS[1][2]),
+    `<tr><th scope="row" title="How often it re-raises when the opponent's first raise comes to it before the flop (3-bet).">Re-raises preflop</th>${ps.map(p => `<td class="num">${tb[p] ? cell(tb[p].n, tb[p].of) : '<span class="dim">–</span>'}</td>`).join('')}</tr>`,
+    `<tr><th scope="row" title="${esc(STYLE_COLS[2][2])}">Bets per call</th>${ps.map(p => {
+      const s = st(p), c = (s.counts || {}).af;
+      return `<td class="num">${s.af_all_aggression ? 'all bets' : s.af == null ? '<span class="dim">–</span>' : `${s.af.toFixed(1)}${c ? `<small class="nof">${c.n} bets, ${c.of} calls</small>` : ''}`}</td>`;
+    }).join('')}</tr>`,
+    rateRow('wtsd', 'To showdown', STYLE_COLS[3][2]),
+    rateRow('wsd', 'Won showdown', STYLE_COLS[4][2]),
+  ];
+  const cost = x => x && x.decisions ? `${money(x.loss_mbb / x.decisions / 1000)}<small class="nof">${plural(x.decisions, 'decision')}</small>` : '<span class="dim">–</span>';
+  let quality;
+  if (q) {
+    const pq = p => q.players[p] || {};
+    quality = `<tr class="hu-qhead"><th scope="row">Gives up per decision, by the solver <span class="soft">(lower is better)</span></th>${ps.map(p => `<td class="num"><b>${cost(pq(p))}</b></td>`).join('')}</tr>`
+      + STREETS.map(s => `<tr class="hu-street"><th scope="row">${s[0].toUpperCase() + s.slice(1)}</th>${ps.map(p => `<td class="num">${cost((pq(p).streets || {})[s])}</td>`).join('')}</tr>`).join('');
+  } else quality = `<tr><th scope="row">Gives up per decision, by the solver</th><td colspan="2" class="soft">${qual && qual.error ? 'Not available for this run.' : 'Working out what each decision cost…'}</td></tr>`;
+  const mistakes = q ? `<div class="hu-mistakes">${ps.map(p => {
+    const ws = (q.players[p] || {}).worst || [];
+    return `<div><h4>${name(p, { effort: false })}: costliest decisions</h4>${ws.length ? `<ol>${ws.map(w => {
+      const cid = w.play.split('/').slice(0, -1).join('/');
+      return `<li><a href="${watchDeal(cid, w.hand)}">Deal ${w.hand + 1}, ${esc(w.street || '')}</a>: ${esc(actWord(w.taken))}, where the solver would ${esc(bestWord(w.best))}.
+        <b class="neg">${money(w.loss_mbb / 1000)}</b>${w.pot_bb != null ? ` <span class="soft">in a ${money(w.pot_bb)} pot</span>` : ''}</li>`;
+    }).join('')}</ol>` : '<p class="soft">None recorded.</p>'}</div>`;
+  }).join('')}</div>` : '';
+  return `<section class="hu-play" aria-labelledby="hu-p">
+    <div class="hu-sec-head"><h3 id="hu-p">How each model played</h3></div>
+    <table class="hu-t"><thead><tr><th scope="col"><span class="sr">Measure</span></th>${ps.map(p => `<th scope="col">${name(p, { effort: false })}</th>`).join('')}</tr></thead>
+      <tbody>${rows.join('')}${quality}</tbody></table>
+    <p class="hu-note">The first six rows are style, not skill; small numbers are the counts behind each rate. The solver rows are the expected value each model gave up at its decisions, as the Watch page reads them${q ? '' : ' (being computed now)'}.</p>
+    ${mistakes}
+  </section>`;
+}
+const STREETS = ['preflop', 'flop', 'turn', 'river'];
+const bestWord = a => ({ all_in: 'go all in' })[a] || (a ? String(a).replace(/_/g, ' ') : 'act differently');
+const actWord = a => ({ fold: 'folded', check: 'checked', call: 'called', bet: 'bet', raise: 'raised', all_in: 'went all in' })[a] || (a ? String(a).replace(/_/g, ' ') : 'acted');
+
+// Where the money came from, from the leader's side: showdown or not, seat, the street the hand ended, pot size.
+// "10 to 30 bb" -> "$200 to $600": the server's pot buckets, said in dollars like every other amount.
+const potWords = k => k.replace(/(\d+(?:\.\d+)?)/g, x => money(Number(x))).replace(/ bb\b/, '').replace(/^./, c => c.toUpperCase());
+function huMoney(P, bb) {
+  const up = P.totals.net_chips >= 0, o = x => up ? x : -x, M = P.money || {};
+  const leader = up ? P.a : P.b;
+  const seat = k => up ? k : k === 'button' ? 'big_blind' : k === 'big_blind' ? 'button' : k;
+  const groups = [
+    ['Showdown', [['showdown', 'Went to showdown'], ['no_showdown', 'No showdown']], M.showdown, k => k],
+    ['Seat', [['button', 'On the button'], ['big_blind', 'In the big blind']], M.position, seat],
+    ['Street the hand ended', STREETS.map(s => [s, s[0].toUpperCase() + s.slice(1)]), M.street, k => k],
+    ['Pot size', Object.keys(M.pot || {}).map(k => [k, potWords(k)]), M.pot, k => k],
+  ];
+  const max = Math.max(1, ...groups.flatMap(g => Object.values(g[2] || {}).map(x => Math.abs(x.net))));
+  const bar = (label, x) => {
+    if (!x) return '';
+    const v = o(x.net), w = Math.abs(v) / max * 50;
+    return `<li><span class="hm-l">${label}<small>${plural(x.hands, 'hand')}</small></span>
+      <span class="hm-bar" aria-hidden="true"><i class="${v < 0 ? 'neg' : 'pos'}" style="${v < 0 ? `right:50%` : `left:50%`};width:${w.toFixed(1)}%"></i></span>
+      <b class="${cls(v)}">${signedCash(v, bb)}</b></li>`;
+  };
+  return `<section class="hu-money" aria-labelledby="hu-m">
+    <div class="hu-sec-head"><h3 id="hu-m">Where ${name(leader, { effort: false })}'s money came from</h3></div>
+    <div class="hm-grid">${groups.map(([title, keys, data, map]) => data ? `<div><h4>${title}</h4><ul>${keys.map(([k, label]) => bar(label, data[map(k)])).join('')}</ul></div>` : '').join('')}</div>
+    <p class="hu-note">As played, before luck is taken out. The seat is ${name(leader, { effort: false })}'s.</p>
+  </section>`;
+}
+
+function headsUp(rep, qual, raw) {
+  const P = rep && !rep.error && (rep.pairings || []).length === 1 ? rep.pairings[0] : null;
+  if (!P || !P.totals || !P.totals.deals) return '';
+  const rps = Array.isArray(raw.pairings) ? raw.pairings : Object.values(raw.pairings || {});
+  const rp = rps.find(x => (x.a === P.a && x.b === P.b) || (x.a === P.b && x.b === P.a)) || null;
+  return `<div class="hu">${huResult(P, rp, P.bb)}${huGraph(P, P.bb)}<div class="hu-two">${huPlay(P, raw, qual, P.bb)}${huMoney(P, P.bb)}</div></div>`;
 }
 
 // The target edge: what a registered run was planned to detect, what that takes, and what it has; for an
@@ -743,6 +1022,7 @@ function adaptationTeaser(rt) {
 
 async function renderBoard(query) {
   const r = state.runs.find(x => x.run === state.run);
+  const huWait = r?.all ? null : huExtras(state.run);  // asked for alongside the ratings, never after them
   let raw = ratingsStore.get(state.run) || null;
   if (!raw) {
     try { raw = await fetchRatings(state.run); } catch (e) { raw = null; if (!ratingsStore.has(state.run)) throw e; }
@@ -792,7 +1072,15 @@ async function renderBoard(query) {
     bindBoard();
     return;
   }
-  html += outcomes(view);
+  const ex = huWait && rt.pairings.length === 1 && !cohort ? await huWait : null;
+  const hu = ex ? headsUp(ex.report, ex.quality, raw) : '';
+  if (hu) {
+    const warn = view.groups.filter(g => g.ranked.length).flatMap((g, i) => {
+      const who = g.leader || g.front_runner, p = who && view.players.find(x => x.player === who);
+      return stripWarnings(view, g, i === 0, who, p, g.pairings.filter(x => verdict(x, plain).tone === 'bad').length, false);
+    });
+    html += (warn.length ? `<div class="hu-warn">${warn.join('')}</div>` : '') + hu;
+  } else html += outcomes(view);
   html += `<div class="results-stack"><div class="rs-standings">${standings(view, waiting)}</div>`;
   html += `<div class="rs-pairings">${pairingsSection(view)}</div></div>`;
   html += referenceSection(view, rt);
@@ -805,6 +1093,7 @@ async function renderBoard(query) {
   html += auditSection(rt);
   $app.innerHTML = html;
   bindBoard();
+  if (hu) bindHuGraph(ex.report.pairings[0], ex.report.pairings[0].bb);
   if (r?.quiz) fillQuizTeaser(state.run);
 }
 function bindBoard() {
@@ -1596,7 +1885,7 @@ async function loadPairing(m) {
   return data;
 }
 
-async function renderMatches(id, params, soft) {
+async function renderMatches(id, params, soft, keepList = false) {
   if (!state.index.length) {
     $app.innerHTML = '<div class="card-box empty"><h2>No matchups in this run yet</h2></div>';
     return;
@@ -1622,12 +1911,13 @@ async function renderMatches(id, params, soft) {
     ['Not started', pairs.filter(P => !P.started.length)]];
   const curP = pairs.find(P => P.key === pairKey(cur));
   const toggle = `<button class="mtoggle" aria-expanded="${!!state.listOpen}"><span>${state.listOpen ? 'Hide matchups' : `All ${plural(pairs.length, 'matchup')}`}</span><i>▾</i></button>`;
-  const list = `<div class="mbar">${toggle}</div>${trackBar(state.run, '/m').replace('track-bar', 'track-bar compact')}` + groups.filter(g => g[1].length).map(([title, ps]) =>
+  const listKey = `${state.run}|${curP ? curP.key : cur.id}|${pairs.map(P => P.key + (P.live ? '*' : '')).join(',')}`;
+  const list = () => `<div class="mbar">${toggle}</div>${trackBar(state.run, '/m').replace('track-bar', 'track-bar compact')}` + groups.filter(g => g[1].length).map(([title, ps]) =>
     `<div class="group">${title}</div>` + ps.map(P => matchNav(P, cur, rt)).join('')).join('');
 
-  let body, after = null;
+  let body, after = null, parts = null;
   try {
-    if (cur.started) [body, after] = await matchBody(cur, params, rt, curP);
+    if (cur.started) [body, after, parts] = await matchBody(cur, params, rt, curP);
     else body = `<div class="card-box empty"><div class="big-suits">♠ ♥ ♦ ♣</div><h2>${plain(cur.a)} vs ${plain(cur.b)}</h2><p>Not started yet: it plays when a seat frees up.</p></div>`;
   } catch (e) {
     body = `<div class="card-box empty"><h2>Couldn't load this matchup</h2><p class="error">${esc(e.message)}</p></div>`;
@@ -1637,13 +1927,22 @@ async function renderMatches(id, params, soft) {
     notes: [...document.querySelectorAll('.play details.notes[open]')].map(e => e.closest('.play').dataset.play),
     about: !!document.querySelector('.about[open]'), opts: !!document.querySelector('.opts.open'), cmp: !!document.querySelector('.cmp[open]'),
   } : null;
-  const scroll = window.scrollY;
-  const listScroll = document.querySelector('.mlist')?.scrollTop || 0;
+  const scroll = soft ? window.scrollY : 0;
+  const listScroll = keepList && state.listFor === listKey ? 0 : document.querySelector('.mlist')?.scrollTop || 0;
   const navScroll = document.querySelector('.dn-rows')?.scrollTop;
-  $app.innerHTML = `<div class="layout"><div class="card-box mlist ${state.listOpen ? 'open' : ''}" role="navigation" aria-label="Matchups">${list}</div><div class="mbody">${body}</div></div>`;
+  // another deal of the matchup on screen: only the matchup's own part changes, the list beside it stays
+  const mb = keepList && state.listFor === listKey ? $app.querySelector('.layout > .mbody') : null;
+  if (mb) patchParts(mb, parts, body);
+  else {
+    $app.innerHTML = `<div class="layout"><div class="card-box mlist ${state.listOpen ? 'open' : ''}" role="navigation" aria-label="Matchups">${list()}</div><div class="mbody"></div></div>`;
+    state.listFor = listKey;
+    state.mparts = null;
+    patchParts($app.querySelector('.mbody'), parts, body);
+  }
+  if (state.view && parts) markDeal(state.view.pos);
   if (soft) window.scrollTo(0, scroll);
   const ml = $app.querySelector('.mlist');
-  ml.scrollTop = listScroll;
+  if (!mb && listScroll) ml.scrollTop = listScroll;   // a kept list keeps its scroll; writing it would force a layout
   ml.querySelector('.mtoggle').onclick = () => {
     state.listOpen = !state.listOpen;
     ml.classList.toggle('open', state.listOpen);
@@ -1651,7 +1950,7 @@ async function renderMatches(id, params, soft) {
     b.setAttribute('aria-expanded', String(state.listOpen));
     b.querySelector('span').textContent = state.listOpen ? 'Hide matchups' : `All ${plural(pairs.length, 'matchup')}`;
   };
-  ml.querySelectorAll('a[href]').forEach(a => a.addEventListener('click', () => { state.listOpen = false; }));
+  if (!mb) ml.querySelectorAll('a[href]').forEach(a => a.addEventListener('click', () => { state.listOpen = false; }));
   if (keep) {
     for (const k of keep.why) {
       const [j, step] = k.split(':');
@@ -1664,8 +1963,47 @@ async function renderMatches(id, params, soft) {
   }
   const rows = $app.querySelector('.dn-rows');
   if (rows && navScroll != null && soft) rows.scrollTop = navScroll;
-  else if (rows) { const on = rows.querySelector('.dn-cell.on'); if (on) rows.scrollTop = Math.max(0, on.offsetTop - rows.offsetTop - rows.clientHeight / 2); }
+  else if (rows) {
+    // centring the deal in the strip reads layout; done after the new deal is painted, not before
+    const centre = () => { const on = rows.querySelector('.dn-cell.on'); if (on && rows.isConnected) rows.scrollTop = Math.max(0, on.offsetTop - rows.offsetTop - rows.clientHeight / 2); };
+    if (keepList) requestAnimationFrame(() => setTimeout(centre, 0)); else centre();
+  }
   if (after) after();
+}
+
+// The matchup body as parts ([key, html]); a part whose html is unchanged since the last deal keeps its nodes (and
+// their layout), every other part is rebuilt. The parts that hold the replay are always rebuilt, because their
+// listeners are added once per build. Without parts (an error, a matchup not started) the body is set whole.
+const REUSABLE = new Set(['scorebar', 'nav', 'about', 'omni', 'cmp']);
+function nodesOf(html, key) {
+  const t = document.createElement('template');
+  t.innerHTML = html.trim();
+  const ns = [...t.content.childNodes];
+  return ns.length ? ns : [document.createComment(key)];
+}
+function patchParts(mb, parts, body) {
+  if (!parts) { mb.innerHTML = body; state.mparts = null; return; }
+  const prev = state.mparts;
+  const same = prev && prev.length === parts.length && prev.every((x, i) => x.key === parts[i][0] && x.nodes.every(n => n.parentNode === mb));
+  if (!same) {
+    const next = parts.map(([key, html]) => ({ key, html, nodes: nodesOf(html, key) }));
+    mb.replaceChildren(...next.flatMap(x => x.nodes));
+    state.mparts = next;
+    return;
+  }
+  state.mparts = parts.map(([key, html], i) => {
+    const old = prev[i];
+    if (REUSABLE.has(key) && old.html === html) return old;
+    const nodes = nodesOf(html, key);
+    old.nodes[0].before(...nodes);
+    old.nodes.forEach(n => n.remove());
+    return { key, html, nodes };
+  });
+}
+// The deal on screen, marked in the deal strip and the big swings (built without it, so they can be kept).
+function markDeal(pos) {
+  $app.querySelectorAll('.dn-cell.on, .jump.swing.on').forEach(b => { b.classList.remove('on'); b.removeAttribute('aria-current'); });
+  $app.querySelectorAll(`.dn-cell[data-seq="${pos}"], .jump.swing[data-seq="${pos}"]`).forEach(b => { b.classList.add('on'); b.setAttribute('aria-current', 'true'); });
 }
 
 // Go to one entry of the pairing's deal sequence: a deal of this conversation, or of another one.
@@ -1770,12 +2108,13 @@ async function matchBody(cur, params, rt, P) {
   const ha = Object.fromEntries(ma.hands.map(h => [h.hand, h]));
   const hb = mb ? Object.fromEntries(mb.hands.map(h => [h.hand, h])) : {};
   const total = ma.config.seeds.length;
-  const played = new Set([...Object.keys(ma.events), ...Object.keys(mb ? mb.events : {})].map(Number));
+  const played = new Set([...ma.episodes, ...(mb ? mb.episodes : [])].map(Number));
   const done = [...Array(total).keys()].filter(k => ha[k] && hb[k]);
   const nets = Object.fromEntries(done.map(k => [k, ha[k].net[0] + hb[k].net[1]]));
   const status = ma.status || {};
   const wanted = params.has('deal') ? Number(params.get('deal')) - 1 : null;
   const pick = follow ? follow.deal : wanted != null && played.has(wanted) ? wanted : !played.size ? 0 : cur.live ? Math.max(...played) : Math.min(...played);
+  await Promise.all(loaded.map((m, j) => loadDeal(m, cur.matches[j].id, pick)));
 
   // the pairing's deals in order; without the server's pairing answer, this conversation alone
   const L = pr ? pr.a : cur.a, R = L === cur.a ? cur.b : cur.a;
@@ -1879,7 +2218,7 @@ async function matchBody(cur, params, rt, P) {
   const swings = Core.sequenceSwings(seq, 5, 10);
   const swingBtns = swings.map(x => {
     const i = seq.indexOf(x);
-    return `<button class="jump swing ${i === pos ? 'on' : ''}" data-seq="${i}" title="Deal ${i + 1}: ${plain(x.net > 0 ? L : R)} won ${money(Math.abs(x.net))} over both plays">
+    return `<button class="jump swing" data-seq="${i}" title="Deal ${i + 1}: ${plain(x.net > 0 ? L : R)} won ${money(Math.abs(x.net))} over both plays">
       ${i + 1}<b class="${cls(x.net)}">${signedCash(x.net, 1)}</b></button>`;
   }).join('');
 
@@ -1933,14 +2272,16 @@ async function matchBody(cur, params, rt, P) {
     <div class="about-body">${verdictLong}<p class="small soft">${population}</p>${rejects.length ? `<ul class="small soft rejects">${rejects.slice(0, 6).map(x => `<li>${x}</li>`).join('')}</ul>` : ''}</div></details>`;
   const nav = `<div class="dealnav card-box"><div class="dn-head"><h3>${planned > seq.length ? `${seq.length} of ${plural(planned, 'deal')} played` : `All ${plural(seq.length, 'deal')}`}</h3>
       <span class="dn-legend"><span><i class="sw pos"></i>${short3(L)} won it</span><span><i class="sw neg"></i>${short3(R)} won it</span><span><i class="sw sd"></i>showdown</span>${tot.provisional || tot.playing ? '<span><i class="sw prov"></i>in progress</span>' : ''}${tot.rejected ? '<span><i class="sw rej"></i>excluded</span>' : ''}${tot.failed ? '<span><i class="sw fail"></i>failed</span>' : ''}</span></div>
-    ${dealNav(seq, pos, L, R, swings)}
+    ${dealNav(seq, -1, L, R, swings)}
     ${swingBtns ? `<div class="jumps"><span class="jump-k">Big swings</span><span class="jump-list">${swingBtns}</span></div>` : ''}
     <div class="keys small soft"><span class="kbd">←</span><span class="kbd">→</span> deals · <span class="kbd">space</span> play · <span class="kbd">,</span><span class="kbd">.</span> step · <span class="kbd">d</span> where they differ · <span class="kbd">m</span> mind · <span class="kbd">r</span> expand thoughts</div></div>`;
-  const body = `${scorebar}${controls}${failureNote(plays, pick)}${sync}${v2ReplayBar(plays)}
-    <div class="pair ${state.mind ? 'show-mind' : ''} ${state.mindPanel ? 'show-mp' : ''} ${state.split && plays.length === 2 ? 'split' : ''}" data-show="${state.showPlay}">${plays.map(p => playPanel(p, cur, bb)).join('')}</div>
-    ${nav}${about}
-    <p class="omni small soft">The viewer shows both players' private cards; each model saw only its own. A seat's hand name uses its own cards and the board.</p>
-    ${comparePanel(plays, cur, bb)}`;
+  // the body in parts, so that switching deals rebuilds only the parts that changed (see `patchParts`)
+  const parts = [['scorebar', scorebar], ['controls', controls], ['fail', failureNote(plays, pick)], ['sync', sync], ['split', v2ReplayBar(plays)],
+    ['pair', `<div class="pair ${state.mind ? 'show-mind' : ''} ${state.mindPanel ? 'show-mp' : ''} ${state.split && plays.length === 2 ? 'split' : ''}" data-show="${state.showPlay}">${plays.map(p => playPanel(p, cur, bb)).join('')}</div>`],
+    ['nav', nav], ['about', about],
+    ['omni', `<p class="omni small soft">The viewer shows both players' private cards; each model saw only its own. A seat's hand name uses its own cards and the board.</p>`],
+    ['cmp', comparePanel(plays, cur, bb)]];
+  const body = parts.map(x => x[1]).join('\n');
   const after = () => {
     const mbody = $app.querySelector('.mbody');
     mbody.classList.toggle('playing', !!rp.playing);
@@ -1991,8 +2332,11 @@ async function matchBody(cur, params, rt, P) {
     if (rp.playing && !rp.hold) schedulePlay();
     bindV2(state.view);
     chase();
+    // the next few deals and the one before, read while the viewer watches this one, so the arrow keys find them
+    const near = [1, 2, 3, 4, -1].map(d => seq[pos + d]).filter(x => x && x.id === cur.id).map(x => x.deal);
+    if (near.length) loaded.forEach((m, j) => loadDeal(m, cur.matches[j].id, near[0], near.slice(1)).catch(() => {}));
   };
-  return [body, after];
+  return [body, after, parts];
 }
 
 function showPlay(j) {
@@ -3042,13 +3386,16 @@ state.mindPanel = store.get('mindpanel', false);
 state.scOpen = new Set();
 const evalStore = new Map(), evalFailed = new Map();
 let fxStore = null;
-async function fetchHandEval(id, hand) {
+async function fetchHandEval(id, hand, signal) {
   if (STATIC) return null;
   try {
-    const r = await fetch(`/api/hand_eval?id=${encodeURIComponent(id)}&hand=${hand}`, { cache: 'no-store' });
+    const r = await fetch(`/api/hand_eval?id=${encodeURIComponent(id)}&hand=${hand}`, { cache: 'no-store', signal });
     return r.ok ? await r.json() : null;
-  } catch (e) { return null; }
+  } catch (e) { if (signal && signal.aborted) throw e; return null; }
 }
+// The solver's reading of the deal on screen only: a deal the viewer has left is not waited for, so its slow
+// answer never holds up the connections the next deal's moves come over.
+let evalAbort = null;
 async function loadForensicsIndex() {
   if (fxStore && fxStore.run === state.run) return fxStore;
   const run = state.run;
@@ -3125,6 +3472,10 @@ function fmtMind(text) {
 }
 
 function notesBaseline(m, hand, seat) {
+  if (m.lite) {
+    const x = (m.prior[hand] || {})[seat];
+    return x ? { notes: x.notes, hand: x.hand } : null;
+  }
   const eps = Object.keys(m.events || {}).map(Number).filter(e => e < hand).sort((a, b) => b - a);
   for (const ep of eps) {
     const ts = (m.events[ep] || []).filter(e => e.kind === 'thought' && (e.data || {}).seat === seat);
@@ -3221,19 +3572,24 @@ function refreshV2() {
 function loadV2(v) {
   loadForensicsIndex().then(() => { if (state.view === v) refreshV2(); });
   if (!state.solver) return;
-  v.plays.forEach(p => {
-    const key = v.ids[p.j] + '#' + v.pick;
-    if (evalStore.has(key)) {
-      const hit = evalStore.get(key);
-      if (hit !== null || Date.now() - (evalFailed.get(key) || 0) < 20000) return;
-    }
-    evalStore.set(key, undefined);
-    fetchHandEval(v.ids[p.j], v.pick).then(ev => {
-      evalStore.set(key, ev);
-      if (!ev) evalFailed.set(key, Date.now());
-      if (state.view === v) refreshV2();
+  if (evalAbort && evalAbort.v !== v) { evalAbort.abort(); evalAbort = null; }
+  const ctl = evalAbort || (evalAbort = Object.assign(new AbortController(), { v }));
+  setTimeout(() => {
+    if (state.view !== v || ctl.signal.aborted) return;   // arrow keys held down: only the deal stopped on
+    v.plays.forEach(p => {
+      const key = v.ids[p.j] + '#' + v.pick;
+      if (evalStore.has(key)) {
+        const hit = evalStore.get(key);
+        if (hit !== null || Date.now() - (evalFailed.get(key) || 0) < 20000) return;
+      }
+      evalStore.set(key, undefined);
+      fetchHandEval(v.ids[p.j], v.pick, ctl.signal).then(ev => {
+        evalStore.set(key, ev);
+        if (!ev) evalFailed.set(key, Date.now());
+        if (state.view === v) refreshV2();
+      }, () => evalStore.delete(key));
     });
-  });
+  }, 200);
 }
 function bindV2(v) {
   const apply = () => {
