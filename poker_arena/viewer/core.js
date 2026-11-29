@@ -9,10 +9,14 @@
 
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const MINUS = '−';
+  // one formatter for every count and amount: toLocaleString builds a new one per call, which made formatting
+  // the largest cost of switching deals on a slow phone
+  const NF = new Intl.NumberFormat('en-US', { maximumFractionDigits: 3 });
+  const fmtNum = n => NF.format(n);
   const signed = (x, d = 0) => x == null ? '' : (Math.round(x * 10 ** d) > 0 ? '+' : Math.round(x * 10 ** d) < 0 ? MINUS : '') + Math.abs(Number(x)).toFixed(d);
-  const plural = (n, word, many = word + 's') => `${Number(n).toLocaleString('en-US')} ${n === 1 ? word : many}`;
+  const plural = (n, word, many = word + 's') => `${fmtNum(Number(n))} ${n === 1 ? word : many}`;
   const trim = v => Number.isInteger(v) ? String(v) : v.toFixed(1).replace(/\.0$/, '');
-  const approx = n => n < 100 ? String(n) : Number(n.toPrecision(2)).toLocaleString('en-US');
+  const approx = n => n < 100 ? String(n) : fmtNum(Number(n.toPrecision(2)));
 
   // ---- stakes: chips shown as dollars --------------------------------------------------------------
   // The engine and the models count chips (blinds 1/2, 200-chip stacks). The pages show the same game as a
@@ -24,7 +28,7 @@
   function usd(d) {
     d = Math.abs(Number(d) || 0);
     const whole = Math.round(d);
-    if (d >= 10 || Math.abs(d - whole) < 0.005) return '$' + whole.toLocaleString('en-US');
+    if (d >= 10 || Math.abs(d - whole) < 0.005) return '$' + fmtNum(whole);
     const c = Math.round(d * 100) / 100;
     return c === 0 ? '$0' : '$' + c.toFixed(2);
   }

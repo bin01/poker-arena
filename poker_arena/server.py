@@ -617,18 +617,59 @@ def _all_runs(rs):
             'hands_per_hour': None, 'eta_seconds': None}
 
 
-def match(root: Path, mid: str):
+PLAY_EVENTS: dict = {}
+
+
+def play_events(d: Path) -> dict:
+    """A play's events by deal, read once per change of events.jsonl: {'by': {deal: [event]}, 'notes': {deal:
+    {seat: {'notes', 'hand'}}}}, where notes are each seat's last written opponent notes from a deal before it
+    (what the replay compares the deal's notes against)."""
+    f = d / 'events.jsonl'
+    stamp = _stat(str(f))
+    hit = PLAY_EVENTS.get(str(d))
+    if hit and hit[0] == stamp:
+        return hit[1]
+    by: dict = {}
+    for e in _lines(f):
+        by.setdefault(e.get('episode', 0), []).append(e)
+    notes, last = {}, {}
+    for k in sorted(by):
+        notes[k] = {str(seat): dict(x) for seat, x in last.items()}
+        for e in by[k]:
+            x = e.get('data') or {}
+            if e.get('kind') == 'thought' and isinstance(x.get('seat'), int):
+                last[x['seat']] = {'notes': x.get('notes') or '', 'hand': k}
+    out = {'by': by, 'notes': notes}
+    PLAY_EVENTS[str(d)] = (stamp, out)
+    return out
+
+
+def match(root: Path, mid: str, lite: bool = False):
+    """One play: summary, config, hands, events by deal, result, failure and its conversation's deal statuses.
+    With `lite` the events are left out (`episodes` lists the deals that have any): the Watch page asks for the
+    deal on screen with `deal_events`, so opening a matchup moves the hands, not every model's every thought."""
     d = (root / mid).resolve()
     if root not in d.parents or not (d / 'config.json').exists():
         return None
-    events = {}
-    for e in _lines(d / 'events.jsonl'):
-        events.setdefault(e.get('episode', 0), []).append(e)
+    ev = play_events(d)
     conv = conversation_status(d.parent) if d.name in SIDES else None
     return {'summary': match_summary(root, d), 'config': _json(d / 'config.json'),
-            'hands': _lines(d / 'hands.jsonl'), 'events': events, 'result': _json(d / 'result.json'),
+            'hands': _lines(d / 'hands.jsonl'),
+            **({'episodes': sorted(ev['by'])} if lite else {'events': ev['by']}),
+            'result': _json(d / 'result.json'),
             'failure': play_failure(d),
             **({'status': {str(k): v for k, v in conv['status'].items()}, 'rejected': conv['rejected'], 'checked': conv['checked']} if conv else {})}
+
+
+def deal_events(root: Path, mid: str, hands):
+    """The events of some deals of a play (`hands`: a deal or a list), each with each seat's opponent notes as
+    they stood before it: {'deals': {deal: {'events', 'notes_before'}}}."""
+    d = (root / mid).resolve()
+    if root not in d.parents or not (d / 'config.json').exists():
+        return None
+    ev = play_events(d)
+    hands = [hands] if isinstance(hands, int) else hands
+    return {'deals': {str(k): {'events': ev['by'].get(k, []), 'notes_before': ev['notes'].get(k, {})} for k in hands}}
 
 
 CONVERSATIONS: dict = {}
@@ -1190,6 +1231,276 @@ def hand_eval(root: Path, mid: str, hand: int) -> dict | None:
     return out
 
 
+def _hand_eval_in_child(root: str, mid: str, hand: int):
+    return hand_eval(Path(root), mid, hand)
+
+
+HAND_EVAL_POOL: list = [None]
+
+
+def hand_eval_off_thread(root: Path, mid: str, hand: int) -> dict | None:
+    """`hand_eval` for the server: a hand already evaluated is answered from memory; otherwise the solver runs in a
+    separate process, so a solver busy with one hand never slows the pages, replays and deals served meanwhile."""
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+    from concurrent.futures.process import BrokenProcessPool
+    d = (root / mid).resolve()
+    if root not in d.parents or not (d / 'config.json').exists():
+        return None
+    stamp = (_mtime(d / 'hands.jsonl'), _mtime(d / 'events.jsonl'))
+    hit = HAND_EVALS.get((str(d), hand))
+    if hit and hit[0] == stamp:
+        return hit[1]
+    for attempt in range(2):
+        if HAND_EVAL_POOL[0] is None:
+            HAND_EVAL_POOL[0] = ProcessPoolExecutor(max_workers=2, mp_context=multiprocessing.get_context('spawn'))
+        try:
+            out = HAND_EVAL_POOL[0].submit(_hand_eval_in_child, str(root), mid, hand).result()
+            break
+        except BrokenProcessPool:
+            HAND_EVAL_POOL[0] = None
+            if attempt:
+                raise
+    if out is not None:
+        HAND_EVALS[(str(d), hand)] = (stamp, out)
+    return out
+
+
+
+# ---- the matchup report: who won the money, who played better, and where the money came from --------------------
+
+POT_BUCKETS = ((10, 'under 10 bb'), (30, '10 to 30 bb'), (100, '30 to 100 bb'), (None, '100 bb or more'))
+STREETS = ('preflop', 'flop', 'turn', 'river')
+
+
+def _conversations(base: Path):
+    """Each verified conversation under base, pooled by pairing the way `aivat.evaluate_run_aivat` pools them:
+    yields (a, b, conversation id, [(a's play-1 hand, a's play-2 hand, a's seat in each)], bb, stack, plays) with
+    a and b in sorted order and only the deals `ratings.read_conversation` verifies."""
+    from .ratings import read_conversation
+    for cfg_path in sorted(base.rglob('a-first/config.json')):
+        mdir = cfg_path.parent.parent
+        if CACHE_DIR in mdir.parts or not (mdir / 'b-first' / 'config.json').exists():
+            continue
+        conv = read_conversation(mdir)
+        if not conv or not conv['verified']:
+            continue
+        ca, cb = conv['configs']
+        ha, hb = conv['hands']
+        game = ca.get('game') or {}
+        p0, p1 = ca['players'][:2]
+        a, b = sorted([p0, p1])
+        seat_a = (0, 1) if p0 == a else (1, 0)    # a's seat in the a-first play and in the b-first play
+        deals = [(k, ha[k], hb[k]) for k in conv['verified']]
+        cid = str(mdir.relative_to(base)) if mdir != base else mdir.name
+        yield a, b, cid, deals, seat_a, game.get('big_unit') or game.get('bb', 2), game.get('stack', 200), \
+            (str((mdir / 'a-first').relative_to(base)), str((mdir / 'b-first').relative_to(base))), (ca, cb)
+
+
+def _three_bet(rec: dict, seat: int) -> tuple[int, int]:
+    """(3-bets, chances) of one seat in one hand: a chance is acting preflop after the other seat has raised once
+    (a voluntary raise; the blinds are not raises), a 3-bet is re-raising it."""
+    raises = 0
+    for x in rec.get('actions') or []:
+        if x.get('street') != 'preflop':
+            break
+        if x['seat'] == seat and raises == 1:
+            return int(x['action'] in ('raise', 'bet', 'all_in')), 1
+        if x['action'] in ('raise', 'bet', 'all_in'):
+            if x['seat'] == seat:
+                return 0, 0     # its own open raise: facing a re-raise next is a 4-bet chance, not a 3-bet one
+            raises += 1
+    return 0, 0
+
+
+def _boot_interval(xs, reps=4000, level=0.95, seed=20251129):
+    """A percentile bootstrap interval of the mean of xs (one value per deal, both plays together)."""
+    import numpy as np
+    xs = np.asarray(xs, dtype=float)
+    if len(xs) < 2:
+        return None
+    rng = np.random.default_rng(seed)
+    means = xs[rng.integers(0, len(xs), size=(reps, len(xs)))].mean(axis=1)
+    lo, hi = np.quantile(means, [(1 - level) / 2, 1 - (1 - level) / 2])
+    return [float(lo), float(hi)]
+
+
+def matchup_report(base: Path) -> dict:
+    """Per pairing of a run, from the verified raw records only: every deal's result for a (raw chips, all-in EV and
+    AIVAT, as `aivat.aivat_hand` computes them), the totals in bb/100 (equal to `aivat.evaluate_run_aivat`), a
+    deal-paired bootstrap interval of each, 3-bet counts, and where a's money came from (showdown or not, a's
+    position, the street the hand ended on, the pot size). Win rates are bb per 100 hands: a's net over both plays
+    of a deal / bb / 2 * 100, averaged over deals."""
+    from .aivat import aivat_hand
+    pools: dict = {}
+    for a, b, cid, deals, seat_a, bb, stack, plays, cfgs in _conversations(base):
+        P = pools.setdefault((a, b), {'a': a, 'b': b, 'bb': bb, 'conversations': [], 'deals': [],
+                                       'three_bet': {a: [0, 0], b: [0, 0]}, 'money': {}})
+        P['conversations'].append({'id': cid, 'plays': list(plays), 'deals': len(deals)})
+        ci = len(P['conversations']) - 1
+        for k, h1, h2 in deals:
+            row = {'c': ci, 'k': k, 'raw': 0.0, 'ev': 0.0, 'aivat': 0.0, 'sd': 0, 'allin': 0}
+            for play, (h, sa) in enumerate(((h1, seat_a[0]), (h2, seat_a[1]))):
+                v = aivat_hand(h, bb, stack)
+                row['raw'] += v['raw_net'][sa]
+                row['ev'] += v['ev_adj_net'][sa]
+                row['aivat'] += v['aivat_net'][sa]
+                row['sd'] += bool(h.get('showdown'))
+                row['allin'] += bool(v['all_in'])
+                for who, seat in ((a, sa), (b, 1 - sa)):
+                    n, of = _three_bet(h, seat)
+                    P['three_bet'][who][0] += n
+                    P['three_bet'][who][1] += of
+                net = float((h.get('net') or [0, 0])[sa])
+                acts = h.get('actions') or []
+                ended = acts[-1].get('street', 'preflop') if acts else 'preflop'   # all in preflop: 'preflop'
+                pot_bb = (h.get('pot') or 0) / bb
+                bucket = next(lbl for lim, lbl in POT_BUCKETS if lim is None or pot_bb < lim)
+                for group, name in (('showdown', 'showdown' if h.get('showdown') else 'no_showdown'),
+                                    ('position', 'button' if h.get('button') == sa else 'big_blind'),
+                                    ('street', ended), ('pot', bucket)):
+                    cell = P['money'].setdefault(group, {}).setdefault(name, {'net': 0.0, 'hands': 0})
+                    cell['net'] += net
+                    cell['hands'] += 1
+            P['deals'].append(row)
+    out = []
+    for (a, b), P in sorted(pools.items()):
+        f = 100 / P['bb'] / 2
+        rows = P['deals']
+        tot = {'deals': len(rows), 'hands': 2 * len(rows), 'net_chips': sum(r['raw'] for r in rows)}
+        for key in ('raw', 'ev', 'aivat'):
+            xs = [r[key] * f for r in rows]
+            m = sum(xs) / len(xs)
+            se = (sum((x - m) ** 2 for x in xs) / (len(xs) - 1)) ** 0.5 / len(xs) ** 0.5 if len(xs) > 1 else None
+            tot[f'{key}_bb100'], tot[f'{key}_se'], tot[f'{key}_boot95'] = m, se, _boot_interval(xs)
+        order = sorted(P['money'].get('street', {}), key=STREETS.index)
+        P['money']['street'] = {k: P['money']['street'][k] for k in order}
+        pots = {lbl: P['money'].get('pot', {}).get(lbl) for _, lbl in POT_BUCKETS}
+        P['money']['pot'] = {k: v for k, v in pots.items() if v}
+        out.append({'a': a, 'b': b, 'bb': P['bb'], 'conversations': P['conversations'], 'totals': tot,
+                    'deals': [[r['c'], r['k'], r['raw'], round(r['ev'], 3), round(r['aivat'], 3), r['sd'], r['allin']]
+                              for r in rows],
+                    'deal_fields': ['conversation', 'deal', 'raw_chips', 'ev_adj_chips', 'aivat_chips', 'showdowns', 'all_ins'],
+                    'three_bet': {p: {'n': n, 'of': of, 'rate': n / of if of else None} for p, (n, of) in P['three_bet'].items()},
+                    'money': P['money'],
+                    'bootstrap': {'kind': 'percentile bootstrap over deals (both plays of a deal resampled together)',
+                                  'resamples': 4000, 'level': 0.95, 'seed': 20251129}})
+    return {'pairings': out}
+
+
+def _quality_hands(job):
+    """The solver's reading of some hands (one play's): [[decision, ...] per hand], each decision as
+    (seat, street, ev_loss_mbb, is_blunder, eval_source, taken, best, pot_bb). Runs in a worker process."""
+    hands, events, solver = job
+    import importlib
+    sol = importlib.import_module('poker_arena.solver')
+    out = []
+    for h, evs in zip(hands, events):
+        try:
+            ev = sol.evaluate_hand(h, events=evs, solver=solver)
+        except Exception:
+            out.append([])
+            continue
+        out.append([(x.get('seat'), x.get('street'), x.get('ev_loss_mbb'), bool(x.get('is_blunder')), x.get('eval_source'),
+                     x.get('taken_action'), x.get('best_action'), x.get('pot_bb')) for x in ev.get('decisions') or []])
+    return out
+
+
+def _one_thread():
+    """A solver worker's numeric libraries use one thread each: several workers with a thread pool apiece
+    oversubscribe the CPUs and finish later than one process alone."""
+    for k in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS', 'NUMEXPR_NUM_THREADS'):
+        os.environ[k] = '1'
+
+
+def _solver_stamp() -> str:
+    """The solver's code as it is on disk: a hand solved by other code is solved again."""
+    import hashlib
+    pkg = Path(__file__).parent
+    return hashlib.sha256(b''.join((pkg / f).read_bytes() for f in ('solver.py', 'cards.py'))).hexdigest()[:12]
+
+
+def matchup_quality(base: Path, solver='dcfr', workers=None, memo: Path | None = None) -> dict:
+    """For a run with one pairing (the only kind the standings show this for), per player, what each verified
+    decision cost by the solver (`solver.evaluate_hand`, the same reading the Watch page shows): decisions, EV loss
+    and blunders by street, how many readings came from the solver itself, and the five costliest decisions with the
+    hand they were in. The hands are solved in parallel worker processes (all CPUs but one), since a 300-hand run
+    takes minutes on one. With `memo` (a file) a hand solved before is read from it, so a run still being played
+    costs only its new hands each time, not the whole run again."""
+    import concurrent.futures as cf
+    import hashlib
+    import multiprocessing as mp
+    convs = list(_conversations(base))
+    if len({(c[0], c[1]) for c in convs}) != 1:
+        return {'pairings': [], 'solver': solver, 'skipped': 'worked out for a run with exactly one pairing'}
+    stamp = _solver_stamp()
+    known = (_json(memo) or {}) if memo else {}
+    known = known.get('hands', {}) if known.get('stamp') == stamp and known.get('solver') == solver else {}
+    items = []
+    pools: dict = {}
+    for a, b, cid, deals, seat_a, bb, stack, plays, cfgs in convs:
+        P = pools.setdefault((a, b), {p: {'streets': {}, 'worst': [], 'decisions': 0, 'loss_mbb': 0.0, 'solver': 0}
+                                     for p in (a, b)})
+        evs = [play_events(base / x)['by'] for x in plays]
+        for j in (0, 1):
+            for k, h1, h2 in deals:
+                h, ev = (h1, h2)[j], evs[j].get(k, [])
+                hk = hashlib.sha256(json.dumps([h, ev], sort_keys=True, separators=(',', ':')).encode()).hexdigest()[:24]
+                items.append((P, cfgs[j]['players'], plays[j], k, h, ev, hk))
+    todo = [x for x in items if x[6] not in known]
+    jobs = [([x[4] for x in todo[i:i + 25]], [x[5] for x in todo[i:i + 25]], solver)
+            for i in range(0, len(todo), 25)]   # small jobs keep every worker busy to the end
+    n = workers or max(1, min(len(jobs), (os.cpu_count() or 2) - 1))
+    if n > 1 and len(jobs) > 1:
+        with cf.ProcessPoolExecutor(n, mp_context=mp.get_context('spawn'), initializer=_one_thread) as ex:
+            results = list(ex.map(_quality_hands, jobs))
+    else:
+        results = [_quality_hands(j) for j in jobs]
+    for x, decisions in zip(todo, (d for res in results for d in res)):
+        known[x[6]] = [list(d) for d in decisions]
+    if memo and todo:
+        try:
+            memo.parent.mkdir(exist_ok=True)
+            tmp = memo.with_suffix('.tmp')
+            tmp.write_text(json.dumps({'stamp': stamp, 'solver': solver, 'hands': {x[6]: known[x[6]] for x in items}},
+                                      separators=(',', ':')))
+            tmp.replace(memo)
+        except OSError:
+            pass   # a read-only root solves again next time
+    for P, players, play, k, _, _, hk in items:
+        for seat, street, loss, blunder, source, taken, best, pot_bb in known[hk]:
+            if not isinstance(seat, int) or seat >= len(players) or loss is None:
+                continue
+            q = P[players[seat]]
+            loss = float(loss)
+            st = q['streets'].setdefault(street or 'preflop', {'decisions': 0, 'loss_mbb': 0.0, 'blunders': 0})
+            st['decisions'] += 1
+            st['loss_mbb'] += loss
+            st['blunders'] += bool(blunder)
+            q['decisions'] += 1
+            q['loss_mbb'] += loss
+            q['solver'] += source != 'heuristic'
+            q['worst'].append({'play': play, 'hand': k, 'street': street, 'loss_mbb': loss, 'taken': taken,
+                               'best': best, 'pot_bb': pot_bb, 'source': source})
+            q['worst'] = sorted(q['worst'], key=lambda w: -w['loss_mbb'])[:5]
+    out = []
+    for (a, b), P in sorted(pools.items()):
+        for q in P.values():
+            q['streets'] = {k: q['streets'][k] for k in STREETS if k in q['streets']}
+        out.append({'a': a, 'b': b, 'players': P})
+    return {'pairings': out, 'solver': solver,
+            'unit': 'mbb: thousandths of a big blind of expected value given up at a decision, by the solver'}
+
+
+def _compute_report_in_child(root: str, run, players_file: str, labels: dict):
+    base = Path(root) if run in (None, '', '.') else (Path(root) / run).resolve()
+    return matchup_report(base)
+
+
+def _compute_quality_in_child(root: str, run, players_file: str, labels: dict):
+    base = Path(root) if run in (None, '', '.') else (Path(root) / run).resolve()
+    return matchup_quality(base, memo=Path(root) / CACHE_DIR / f'quality-hands-{key(run or ".")}.json')
+
 CALLS_PER_HAND = 5.0      # model decisions per hand, both seats together, counting the occasional retry
 SECONDS_PER_CALL = 12.0   # a typical reasoning-model reply
 PLAN_PREVIEWS: dict = {}
@@ -1354,7 +1665,9 @@ def export(root, out, players_file='players.toml') -> int:
                     put(f'pairing-{key(pairing_key(r["run"], a, b))}.json', _exportable(pr))
         put(f'ratings-{key(r["run"])}.json', ratings_for(root, r['run'], boot=300))
         if not r.get('all'):
-            for name, fn in (('scorecard', scorecard_for), ('forensics', forensics_for)):
+            for name, fn in (('scorecard', scorecard_for), ('forensics', forensics_for),
+                             ('report', lambda root_, run_: matchup_report(_run_base(root_, run_))),
+                             ('quality', lambda root_, run_: matchup_quality(_run_base(root_, run_)))):
                 try:
                     obj = fn(root, r['run'])
                 except Exception:
@@ -1425,11 +1738,14 @@ class RatingsCache:
         self.jobs_lock = threading.Lock()
 
     def _in_child(self, run):
+        import multiprocessing
         from concurrent.futures import ProcessPoolExecutor
         from concurrent.futures.process import BrokenProcessPool
         for attempt in range(2):
             if self.pool is None:
-                self.pool = ProcessPoolExecutor(max_workers=1)
+                # spawn, not fork: a child forked from this threaded server can inherit a held lock and hang for
+                # good (the default on Linux), which left the standings 'pending' forever
+                self.pool = ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context('spawn'))
             try:
                 return self.pool.submit(self.child_fn, str(self.root), run, self.players_file, dict(LABELS)).result()
             except BrokenProcessPool:
@@ -1541,6 +1857,19 @@ class ScorecardCache(RatingsCache):
     prefix = 'scorecard'
 
 
+
+class ReportCache(RatingsCache):
+    """The matchup report (`matchup_report`): luck-adjusted results and where the money came from."""
+    child_fn = staticmethod(_compute_report_in_child)
+    prefix = 'report'
+
+
+class QualityCache(RatingsCache):
+    """The solver's cost of every decision (`matchup_quality`): minutes for a big run, so always off the path."""
+    child_fn = staticmethod(_compute_quality_in_child)
+    prefix = 'quality'
+
+
 def _cache_answer(handler, cache, run):
     if run == '*':
         return handler.send(404, '{"error": "the all-runs view has no scorecard; pick a run"}')
@@ -1563,8 +1892,12 @@ def serve(root, port=8800, host='127.0.0.1', players_file='players.toml'):
     PLAYERS_FILE[0] = players_file
     cache = RatingsCache(root, players_file)
     scores = ScorecardCache(root, players_file)
+    reports = ReportCache(root, players_file)
+    quality = QualityCache(root, players_file)
     order = [r['run'] for r in sorted(runs(root), key=lambda r: (bool(r.get('all')), -r['updated']))]
     cache.warm(order)
+    reports.warm([r for r in order if r != '*'])
+    quality.warm([r for r in order if r != '*'])
     warm_conversations(root, [r for r in order if r != '*'])
     warm_quizzes(root, [r for r in order if r != '*'])
 
@@ -1572,12 +1905,32 @@ def serve(root, port=8800, host='127.0.0.1', players_file='players.toml'):
         def log_message(self, *args):
             pass
 
-        def send(self, code, body, ctype='application/json'):
+        def send(self, code, body, ctype='application/json', etag=None):
             data = body if isinstance(body, bytes) else body.encode()
+            if etag and etag in (self.headers.get('If-None-Match') or ''):
+                self.send_response(304)
+                self.send_header('ETag', etag)
+                self.send_header('Cache-Control', 'no-cache')
+                try:
+                    self.end_headers()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
+            # text answers are gzipped for clients that take it: a matchup's records are mostly repeated keys
+            zipped = len(data) > 1024 and 'gzip' in (self.headers.get('Accept-Encoding') or '') and not ctype.startswith('image/')
+            if zipped:
+                import gzip
+                data = gzip.compress(data, compresslevel=5, mtime=0)
             self.send_response(code)
             self.send_header('Content-Type', ctype)
             self.send_header('Content-Length', str(len(data)))
-            self.send_header('Cache-Control', 'no-store')
+            if zipped:
+                self.send_header('Content-Encoding', 'gzip')
+                self.send_header('Vary', 'Accept-Encoding')
+            # the app's own files are revalidated (a 304 when unchanged); answers about runs are never stored
+            self.send_header('Cache-Control', 'no-cache' if etag else 'no-store')
+            if etag:
+                self.send_header('ETag', etag)
             try:
                 self.end_headers()
                 self.wfile.write(data)
@@ -1594,7 +1947,14 @@ def serve(root, port=8800, host='127.0.0.1', players_file='players.toml'):
                 if url.path == '/api/index':
                     return self.send(200, json.dumps(index(root, run)))
                 if url.path == '/api/match':
-                    data = match(root, q.get('id', [''])[0])
+                    data = match(root, q.get('id', [''])[0], lite=q.get('lite', [''])[0] == '1')
+                    return self.send(200, json.dumps(data)) if data else self.send(404, '{"error": "no such match"}')
+                if url.path == '/api/deal':
+                    try:
+                        hands = [int(x) for x in q.get('hand', ['0'])[0].split(',')[:12]]
+                    except ValueError:
+                        return self.send(400, '{"error": "hand must be a number"}')
+                    data = deal_events(root, q.get('id', [''])[0], hands)
                     return self.send(200, json.dumps(data)) if data else self.send(404, '{"error": "no such match"}')
                 if url.path == '/api/pairing':
                     parts = q.get('p', [''])[0].split('|')
@@ -1605,6 +1965,10 @@ def serve(root, port=8800, host='127.0.0.1', players_file='players.toml'):
                     return self.send(200, json.dumps(data)) if data is not None else self.send(404, '{"error": "no quiz in this run"}')
                 if url.path == '/api/scorecard':
                     return _cache_answer(self, scores, run)
+                if url.path == '/api/report':
+                    return _cache_answer(self, reports, run)
+                if url.path == '/api/quality':
+                    return _cache_answer(self, quality, run)
                 if url.path == '/api/forensics':
                     data = forensics_for(root, run)
                     return self.send(200, json.dumps(data)) if data is not None else self.send(404, '{"error": "no such run"}')
@@ -1613,7 +1977,7 @@ def serve(root, port=8800, host='127.0.0.1', players_file='players.toml'):
                         hand = int(q.get('hand', ['0'])[0])
                     except ValueError:
                         return self.send(400, '{"error": "hand must be a number"}')
-                    data = hand_eval(root, q.get('id', [''])[0], hand)
+                    data = hand_eval_off_thread(root, q.get('id', [''])[0], hand)
                     return self.send(200, json.dumps(data)) if data is not None else self.send(404, '{"error": "no such hand"}')
                 if url.path == '/api/plan_preview':
                     return self.send(200, json.dumps(plan_preview(plan_params(q))))
@@ -1635,7 +1999,8 @@ def serve(root, port=8800, host='127.0.0.1', players_file='players.toml'):
             name = 'index.html' if url.path in ('/', '') else url.path.lstrip('/')
             f = (VIEWER / name).resolve()
             if f.parent == VIEWER.resolve() and f.suffix in TYPES and f.exists():
-                return self.send(200, f.read_bytes(), TYPES[f.suffix])
+                st = f.stat()
+                return self.send(200, f.read_bytes(), TYPES[f.suffix], etag=f'"{st.st_mtime_ns:x}-{st.st_size:x}"')
             self.send(404, 'not found', 'text/plain')
 
     server = ThreadingHTTPServer((host, port), Handler)
