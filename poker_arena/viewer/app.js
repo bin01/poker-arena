@@ -12,7 +12,7 @@ const store = {
   set(k, v) { try { localStorage.setItem('poker-arena.' + k, JSON.stringify(v)); } catch (e) { /* private mode */ } },
 };
 const state = { runs: [], run: null, index: [], kinds: {}, labels: {}, timer: null, mind: store.get('mind', false),
-  matches: new Map(), view: null, replay: null, page: null, checked: null, showPlay: 0, carry: false,
+  matches: new Map(), view: null, replay: null, page: null, checked: null, showPlay: 0, carry: false, carryLive: false, followAt: null, cheered: new Set(),
   autoNext: store.get('autonext', true), mode: store.get('timeline', 'aligned'), listOpen: false, mapOpen: null, metric: store.get('metric', 'vpip'),
   speed: store.get('speed', 'normal'), order: store.get('order', 'decided') };
 
@@ -170,7 +170,7 @@ async function route(opts = {}) {
   const page = parts.slice(0, 4).join('/');
   const fresh = page !== state.page;
   state.page = page;
-  if (fresh && !soft) $app.classList.add('busy');
+  if (fresh && !soft && !opts.keep) $app.classList.add('busy');
   let cur;
   try {
     const reuse = opts.nav && state.loadedAt && Date.now() - state.loadedAt < 60000;
@@ -230,6 +230,7 @@ async function route(opts = {}) {
     state.labels = {}; state.kinds = {};   // per run: an id can name another model, or level, in another run
     for (const m of state.index) { Object.assign(state.kinds, m.kinds || {}); Object.assign(state.labels, m.labels || {}); }
     sectionCount = 0;
+    if (tab !== 'matches') { dropReplay(state.replay); state.followAt = null; }
     if (tab === 'quiz') {
       state.view = null;
       await renderQuiz(parts[3] ? decodeURIComponent(parts.slice(3).join('/')) : '');
@@ -248,7 +249,7 @@ async function route(opts = {}) {
       if (soft) window.scrollTo(0, y);
     }
     cur = state.runs.find(r => r.run === run);
-    if (fresh && !soft) window.scrollTo(0, 0);
+    if (fresh && !soft && !opts.keep) window.scrollTo(0, 0);
   } catch (e) {
     if (!soft) $app.innerHTML = `<div class="card-box empty"><h2>Couldn't load this page</h2><p class="error">${esc(e.message)}</p></div>`;
   }
@@ -1676,7 +1677,7 @@ function goSeq(i) {
   if (!x) return false;
   if (x.id === v.cur.id && !v.played.has(x.deal)) return false;
   history.replaceState(null, '', matchLink(x.id, x.deal));
-  route({ nav: true });
+  route({ nav: true, keep: true });   // another deal of the same matchup: the page stays where it is
   return true;
 }
 
@@ -1739,7 +1740,32 @@ function dealNav(seq, pos, L, R, swings) {
 }
 
 async function matchBody(cur, params, rt, P) {
-  const [loaded, pr] = await Promise.all([Promise.all(cur.matches.map(x => loadMatch(x.id))), loadPairing(cur)]);
+  const pr = await loadPairing(cur);
+  const runRec = state.runs.find(r => r.run === state.run) || null;
+  // Following live: the address names no deal and this pairing is being played. The deal on screen stays until
+  // it is over; the view moves to the next one only after a pause the viewer can see, skip or cancel.
+  const liveOf = x => !!(pr && pr.conversations[x.conv] && pr.conversations[x.conv].live);
+  const at = state.followAt && P && state.followAt.pair === P.key ? state.followAt : null;
+  let follow = null;
+  if (!STATIC && pr && P && !params.has('deal')) {
+    const seq0 = Core.dealSequence(pr);
+    let i = at ? seq0.findIndex(x => x.id === at.id && x.deal === at.deal) : -1;
+    // a viewer already following keeps following between sessions, and through deals played while the one on
+    // screen was still being shown, the last deal of the match included, until its ending has been shown
+    const shown = at && state.replay && state.replay.key === `${at.id}#${at.deal}` ? state.replay : null;
+    const going = runRec && (runRec.live || (runRec.status === 'running' && Date.now() / 1000 - (runRec.updated || 0) < 600));
+    const on = P.live || (i >= 0 && (going || i < seq0.length - 1 || state.carryLive || (shown && !shown.revealed)));
+    if (i < 0 || !on) i = on ? Core.liveStart(seq0, liveOf) : -1;
+    const m = i >= 0 ? state.index.find(m => m.id === seq0[i].id) : null;
+    if (m && m.started) { cur = m; follow = { deal: seq0[i].deal, next: -1 }; state.followAt = { pair: P.key, id: m.id, deal: follow.deal }; }
+  }
+  if (!follow && at && !params.has('deal')) {
+    // the match stopped being live while it was followed (it ended, or it was stopped): stay on the deal on screen
+    const m = state.index.find(m => m.id === at.id);
+    if (m && m.started) { cur = m; params = new URLSearchParams(`deal=${at.deal + 1}`); history.replaceState(null, '', matchLink(m.id, at.deal)); }
+  }
+  if (!follow) state.followAt = null;
+  const loaded = await Promise.all(cur.matches.map(x => loadMatch(x.id)));
   const [ma, mb] = loaded;
   const pairing = rt ? rt.pairings.find(p => pairKey(p) === pairKey(cur)) || null : null;
   const bb = ma.config.game.big_unit || ma.config.game.bb || 1;
@@ -1751,7 +1777,7 @@ async function matchBody(cur, params, rt, P) {
   const nets = Object.fromEntries(done.map(k => [k, ha[k].net[0] + hb[k].net[1]]));
   const status = ma.status || {};
   const wanted = params.has('deal') ? Number(params.get('deal')) - 1 : null;
-  const pick = wanted != null && played.has(wanted) ? wanted : !played.size ? 0 : cur.live ? Math.max(...played) : Math.min(...played);
+  const pick = follow ? follow.deal : wanted != null && played.has(wanted) ? wanted : !played.size ? 0 : cur.live ? Math.max(...played) : Math.min(...played);
 
   // the pairing's deals in order; without the server's pairing answer, this conversation alone
   const L = pr ? pr.a : cur.a, R = L === cur.a ? cur.b : cur.a;
@@ -1765,49 +1791,74 @@ async function matchBody(cur, params, rt, P) {
   const gaveUp = new Set(loaded.filter(m => m && m.failure && !m.result).map(m => m.failure.hand));
   for (const x of seq) if (x.id === cur.id && gaveUp.has(x.deal) && !['verified', 'unchecked', 'rejected'].includes(x.status)) Object.assign(x, { status: 'failed', net: null });
   const pos = Math.max(0, seq.findIndex(x => x.id === cur.id && x.deal === pick));
+  const key = cur.id + '#' + pick;
+  const failedHere = (seq[pos] || {}).status === 'failed';
+  // a deal that is over: both plays have a result, or it failed, or (while following) its session stopped
+  const ended = pick in nets || failedHere || (!!follow && !!seq[pos] && !liveOf(seq[pos]) && !cur.live);
+  if (follow && ended) follow.next = Core.liveNext(seq, pos, liveOf);
+  // No spoilers while following: a result that has just come in is not counted on screen until the replay has
+  // shown the hand ending (the last moves, then the showdown).
+  const seen = state.replay && state.replay.key === key ? state.replay : null;
+  const suspense = !!follow && pick in nets && !(seen && seen.revealed) && (!!seen || state.carryLive);
+  if (suspense && seq[pos]) seq[pos] = { ...seq[pos], net: null, status: 'playing' };
+  // nor does anything played after the deal on screen, when the viewer is a deal or more behind the table
+  if (follow) for (let i = pos + 1; i < seq.length; i++) if (seq[i].net != null) seq[i] = { ...seq[i], net: null, status: 'playing' };
   const tot = Core.sequenceTotals(seq);
-  const planned = Math.max(seq.length, (own.conversations || []).reduce((t, c) => t + (c.deals_total || 0), 0));
+  const over = Core.pairingOver(runRec, P, tot);
+  // every deal the plan holds for this pairing so far, sessions that have not started included
+  const planned = Math.max(seq.length, (own.conversations || []).reduce((t, c) => t + (c.deals_total || 0), 0), P ? P.ms.reduce((t, m) => t + (m.deals_total || 0), 0) : 0);
   const multiConv = own.conversations.length > 1;
-  state.view = { cur, pick, total, played, seq, pos };
+  state.view = { cur, pick, total, played, seq, pos, follow, ended, suspense, over, failedHere, L, R, pair: P ? P.key : pairKey(cur), canLive: !!follow || (!STATIC && !!pr && !!P && P.live), planned, tot };
 
   // the scoreboard: the whole pairing, checked deals only
   const v = pairing ? verdict(pairing, plain) : null;
   const lead = tot.net > 0 ? L : tot.net < 0 ? R : null;
   const amount = money(Math.abs(tot.net));
   const rate = tot.counted ? Math.abs(tot.net) / (2 * tot.counted) * 100 : 0;
-  const face = (p, side) => `<div class="sb-face ${side} ${lead === p ? 'ahead' : ''}">${monogram(p, 'lg')}<div class="sb-name">${name(p)}</div></div>`;
+  // "won" is the money over these deals; exploratory play (memory mode, combined history) only "finished ahead"
+  const soft = (runRec && runRec.track === 'adaptation') || state.run === '*';
+  const face = (p, side) => `<div class="sb-face ${side} ${lead === p ? 'ahead' : ''}">${monogram(p, 'lg')}<div class="sb-name">${name(p)}${over && lead === p && !soft ? '<span class="sb-won">Winner</span>' : ''}</div></div>`;
+  const proven = v && v.decided && lead && (Core.verdictSides(pairing) || {}).winner === lead;
+  const finalWord = lead ? `${short3(lead)} ${soft ? 'finished ahead' : 'won'} by` : '';
+  state.view.final = { lead, amount, word: soft ? 'finished ahead' : 'won', counted: tot.counted };
   const left = [tot.playing ? '1 playing' : '', tot.provisional ? `${tot.provisional} in progress` : '', tot.rejected ? `${tot.rejected} excluded` : '', tot.failed ? `${tot.failed} failed` : ''].filter(Boolean);
   const leftTip = 'Deals still waiting for their seat-swapped replay, flagged by replay checks, or stopped by an error are not counted in totals.';
-  const scorebar = `<div class="scorebar card-box">
+  const scorebar = `<div class="scorebar card-box ${over ? 'final' : ''}">
       ${face(L, 'left')}
       <div class="sb-mid">
-        <div class="sb-score">${!tot.counted ? '<span class="sb-word">No deals counted yet</span>' : lead ? `<span class="sb-word">${short3(lead)} up</span> <b>${amount}</b>` : '<b class="even">Even</b>'}</div>
+        ${over ? '<div class="sb-final"><span>Final</span></div>' : ''}
+        <div class="sb-score">${!tot.counted ? '<span class="sb-word">No deals counted yet</span>' : lead ? `<span class="sb-word">${over ? finalWord : `${short3(lead)} up`}</span> <b>${amount}</b>` : `<b class="even">${over ? 'Finished even' : 'Even'}</b>`}</div>
         <div class="sb-sub">${tot.counted ? `<span class="hide-xs" title="${esc(rateTip(rate))}">${trim(Math.round(rate))} bb/100 · </span>${plural(tot.counted, 'deal')}${tot.checked ? '' : ' (unverified)'}` : ''}${multiConv && P ? `<span class="hide-xs"> · ${scopeText(P)}</span>` : ''}</div>
         ${(v && notable(pairing, v)) || left.length ? `<div class="sb-verdict">${v && notable(pairing, v) ? verdictCell(pairing, v, { compact: true }) : ''}
           ${left.length ? `<span class="chip warn" title="${esc(leftTip)}">${left.join(' · ')} · not counted</span>` : ''}</div>` : ''}
+        ${over && lead && !proven ? `<div class="sb-note">Money won over these deals, not a verdict on the stronger model.</div>` : ''}
       </div>
       ${face(R, 'right')}</div>`;
 
   const order = [...played].sort((x, y) => x - y);
-  const dealNet = pick in nets ? sign * nets[pick] : null;
-  const failedHere = (seq[pos] || {}).status === 'failed';
-  const outcome = failedHere ? '<b class="neg">stopped on an error</b> · not counted' : dealNet == null ? 'in progress' : dealNet === 0 ? 'even over both plays'
-    : `<b>${short3(dealNet > 0 ? L : R)}</b> wins it by <b class="gold">${cash(Math.abs(dealNet), bb)}</b> over both plays`;
 
   const plays = [ma, mb].filter(Boolean).map((m, j) => ({ m, j, failure: m.failure && !m.result && m.failure.hand === pick ? m.failure : null, names: m.config.players.map(x => esc(nameParts(labelText(x))[0])),
     ...PokerTable.steps(m.events[pick] || []) }));
   const mode = timelineMode();
   const frames = PokerTable.timeline(plays.map(p => p.steps), mode);
   const last = frames.length - 1;
-  const key = cur.id + '#' + pick;
   // a finished deal opens at its first step; a deal still being played follows the latest step
   const following = !(pick in nets);
-  const carry = state.carry;
-  state.carry = false;
-  const rp = state.replay && state.replay.key === key ? state.replay
-    : { key, s: following && !carry ? last : 0, follow: following && !carry, playing: !!carry, fresh: true };
+  const carry = state.carry, carryLive = state.carryLive;
+  state.carry = state.carryLive = false;
+  if (!seen) dropReplay(state.replay);
+  // arriving live from the deal before, the new deal is dealt on screen and then caught up, move by move
+  const rp = seen || (follow ? { key, s: carryLive ? 0 : last, follow: true, playing: false, fresh: true }
+    : { key, s: following && !carry ? last : 0, follow: following && !carry, playing: !!carry, fresh: true });
+  if (follow && !rp.follow) { rp.follow = true; rp.playing = false; }
   if (rp.fresh && params.has('step')) { rp.s = Math.max(0, Math.min(last, Number(params.get('step')) - 1 || 0)); rp.follow = rp.s >= last; }
-  if (rp.follow && !rp.playing) rp.s = last;
+  // news of a deal on screen is played forward from where the viewer is (see `chase`), never jumped to
+  if (rp.follow && !rp.playing && rp.fresh && !(follow && carryLive)) rp.s = last;
+  if (rp.follow && !rp.playing && !rp.fresh && rp.shown) {
+    // the first moment that is not behind what each table already shows; `chase` plays on from there
+    const i = frames.findIndex(f => f.at.every((k, j) => k >= (rp.shown[j] ?? 0)));
+    rp.s = i < 0 ? last : i;
+  }
   rp.frames = frames;
   rp.mode = mode;
   rp.last = last;
@@ -1818,6 +1869,7 @@ async function matchBody(cur, params, rt, P) {
   state.view.bb = bb;
   state.view.ids = cur.matches.map(x => x.id);
   state.view.nets = nets;
+  state.view.sign = sign;
 
   const diff = plays.length === 2 ? Core.firstDifference(plays[0].log, plays[1].log) : null;
   const diffFrame = diff ? PokerTable.frameOf(frames, diff.steps[0] != null ? 0 : 1, diff.steps[0] ?? diff.steps[1]) : -1;
@@ -1848,7 +1900,7 @@ async function matchBody(cur, params, rt, P) {
   const controls = `<div class="controls card-box" role="group" aria-label="Replay">
     <div class="deal-title"><span class="nav"><button data-seq="${pos - 1}" ${pos > 0 ? '' : 'disabled'} aria-label="Previous deal" title="Previous deal (←)">‹</button></span>
       <h2>Deal ${pos + 1}<small> / ${planned}</small>${where ? `<span class="round">${esc(where)}</span>` : ''}</h2>
-      <span class="nav"><button data-seq="${pos + 1}" ${pos < seq.length - 1 ? '' : 'disabled'} aria-label="Next deal" title="Next deal (→)">›</button></span>${popTag}</div>
+      <span class="nav"><button data-seq="${pos + 1}" ${pos < seq.length - 1 ? '' : 'disabled'} aria-label="Next deal" title="Next deal (→)">›</button></span>${state.view.canLive ? liveButton(!!follow) : ''}${popTag}</div>
     <div class="ctls">
       <button class="ctl" data-ctl="start" title="Back to the deal" aria-label="Back to the start">⏮</button>
       <button class="ctl" data-ctl="prev" title="Step back (,)" aria-label="Step back">◀</button>
@@ -1864,11 +1916,11 @@ async function matchBody(cur, params, rt, P) {
         <div class="opts" id="opts" role="group" aria-label="More playback options">
           <label class="opt-row speed" title="How fast each move plays"><span>Speed</span><select id="speed" aria-label="Playback speed">${Object.entries(SPEEDS).map(([k, x]) =>
             `<option value="${k}" ${k === state.speed ? 'selected' : ''}>${x.label}</option>`).join('')}</select></label>
-          <button class="opt-row toggle" id="auto-toggle" aria-pressed="${state.autoNext}" title="Automatically advance to the next deal when this one finishes">Auto-next deal</button>
+          <button class="opt-row toggle" id="auto-toggle" aria-pressed="${state.autoNext}" title="While a replay plays, go on to the next deal a few seconds after this one ends">Auto-next deal</button>
           ${two ? `<button class="opt-row toggle" id="sync-toggle" aria-pressed="${state.mode === 'aligned'}" ${state.split ? 'disabled' : ''} title="On: Play 1 and Play 2 move through flop, turn, and river together. Off: Play 1 finishes, then Play 2">Sync both plays</button>` : ''}
           <button class="opt-row toggle" id="mind-toggle" aria-pressed="${state.mind}" title="Expand every move's private reasoning inside the hand log (r)">Expand all thoughts</button>
-          ${diffBtn ? `<span class="opt-row">${diffBtn}</span>` : ''}</div></span></span>
-    <span class="deal-outcome soft">${outcome}</span></div>`;
+          ${diffBtn ? `<span class="opt-row">${diffBtn}</span>` : ''}</div></span></span></div>
+    <div class="deal-result" role="status" aria-live="polite" hidden></div>`;
 
   const sync = plays.length === 2 ? `<div class="sync" role="tablist" aria-label="Which play">
     ${plays.map(p => `<button class="sync-row" role="tab" data-sync="${p.j}" aria-pressed="${state.showPlay === p.j}" aria-selected="${state.showPlay === p.j}"><span class="sync-k">${p.j ? 'Play 2 · swapped' : 'Play 1'}</span><span class="sync-now"></span></button>`).join('')}
@@ -1896,10 +1948,13 @@ async function matchBody(cur, params, rt, P) {
     mbody.classList.toggle('playing', !!rp.playing);
     $app.querySelectorAll('[data-seq]').forEach(b => b.onclick = () => { stopPlay(); goSeq(Number(b.dataset.seq)); });
     $app.querySelectorAll('[data-ctl]').forEach(b => b.onclick = () => control(b.dataset.ctl));
+    $app.querySelector('.live-btn')?.addEventListener('click', () => state.view.follow ? leaveLive() : goLive());
+    $app.querySelector('.deal-result')?.addEventListener('click', resultClick);
     const sc = $app.querySelector('.scrub');
-    if (sc) sc.oninput = () => { stopPlay(); setStep(Number(sc.value)); };
+    if (sc) sc.oninput = () => { leaveLive(); stopPlay(); setStep(Number(sc.value)); };
     $app.querySelectorAll('.ev[data-step]').forEach(el => el.addEventListener('click', e => {
       if (e.target.closest('.why')) return;
+      leaveLive();
       stopPlay();
       setStep(PokerTable.frameOf(state.replay.frames, Number(el.closest('.play').dataset.play), Number(el.dataset.step)));
     }));
@@ -1935,8 +1990,9 @@ async function matchBody(cur, params, rt, P) {
     rp.fresh = false;
     applyStep(fresh ? null : 'keep');
     if (fresh) $app.querySelectorAll('.ptable').forEach(t => t.classList.add('deal-in'));
-    if (rp.playing) schedulePlay();
+    if (rp.playing && !rp.hold) schedulePlay();
     bindV2(state.view);
+    chase();
   };
   return [body, after];
 }
@@ -1965,7 +2021,11 @@ function setOpts(open) {
   $app.querySelector('.opts-toggle')?.setAttribute('aria-expanded', String(open));
 }
 document.addEventListener('click', e => { if (!e.target.closest('.more-wrap')) setOpts(false); });
-document.addEventListener('keydown', e => { if (e.key === 'Escape') setOpts(false); });
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape') return;
+  setOpts(false);
+  if (state.replay?.hold) { if (state.view?.follow) leaveLive(); else stopPlay(); }   // Esc keeps this deal on screen
+});
 
 // The same moment of the deal on a new timeline, after the mode or the screen width changes.
 function rebuildTimeline() {
@@ -2162,6 +2222,7 @@ function applyStep(mode) {
     });
   });
   const at = v.plays.map(p => p.steps.length ? Math.min(f.at[p.j] ?? 0, p.steps.length - 1) : -1);
+  rp.shown = at;
   v.plays.forEach(p => {
     const el = $app.querySelector(`.play[data-play="${p.j}"] .now-line`);
     if (el) el.innerHTML = nowText(p, at[p.j], v.bb, true);
@@ -2194,13 +2255,13 @@ function applyStep(mode) {
   if (sc) { sc.max = rp.last; sc.value = s; }
   const txt = $app.querySelector('.step-text');
   if (txt) {
-    if (s >= rp.last) txt.textContent = 'End of the deal';
+    if (s >= rp.last) txt.textContent = v.ended || !v.cur.live ? 'End of the deal' : 'Live · latest move';
     else if (rp.mode === 'sequence' && f.focus != null) {
       const p = v.plays[f.focus];
       txt.textContent = `Play ${f.focus + 1} · step ${(f.at[f.focus] ?? 0) + 1} of ${p ? p.steps.length : 1}`;
     } else txt.textContent = `${SEG_NAME[f.seg] || ''} · step ${s + 1} of ${rp.last + 1}`;
   }
-  $app.querySelector('.deal-outcome')?.classList.toggle('spoiler', s < rp.last);
+  drawResult();
   refreshV2();
   const pb = $app.querySelector('[data-ctl="play"]');
   if (pb) pb.innerHTML = rp.playing ? '❚❚ Pause' : s >= rp.last ? '↺ Replay' : s === 0 ? '▶ Watch<span class="hide-xs"> from start</span>' : '▶ Play';
@@ -2216,28 +2277,236 @@ function schedulePlay() {
   clearTimeout(state.replay?.timer);
   const rp = state.replay;
   if (!rp || !rp.playing) return;
+  if (rp.s >= rp.last) { nextDeal(rp); return; }
   const f = rp.frames[rp.s], g = rp.frames[rp.s + 1];
   const handover = g && f.focus != null && g.focus !== f.focus;
   const k = (SPEEDS[state.speed] || SPEEDS.normal).k;
   rp.timer = setTimeout(() => {
     if (!rp.playing) return;
-    if (rp.s >= rp.last) { nextDeal(rp); return; }
     setStep(rp.s + 1);
     schedulePlay();
   }, k * (handover ? 3200 : rp.s >= rp.last - 1 ? 2800 : 2200));
 }
 // At the end of a deal, playback goes on to the next deal of the pairing (into the next conversation too),
-// unless that is switched off.
+// unless that is switched off: the result stays up for a countdown the viewer can skip or cancel.
 function nextDeal(rp) {
   const v = state.view;
-  const next = v && v.seq[v.pos + 1];
-  if (!state.autoNext || !next || (next.id === v.cur.id && !v.played.has(next.deal))) { stopPlay(); return; }
-  rp.timer = setTimeout(() => {
-    if (!rp.playing) return;
-    state.carry = true;
-    if (!goSeq(v.pos + 1)) { state.carry = false; stopPlay(); }
-  }, (SPEEDS[state.speed] || SPEEDS.normal).k * 2400);
+  if (!state.autoNext || !canStep(v)) { stopPlay(); return; }
+  if (!rp.hold) startHold('replay');
 }
+// Whether the pairing has a deal after this one that can be opened.
+function canStep(v) {
+  const next = v && v.seq[v.pos + 1];
+  return !!next && !(next.id === v.cur.id && !v.played.has(next.deal));
+}
+
+// ---- the end of a deal: who won it, and what happens next ------------------------------------------------
+// A deal's result stays on screen for a countdown before the view moves on: `kind` 'live' while following a
+// match being played (the next deal has started), 'replay' while a replay plays through the deals.
+function startHold(kind) {
+  const rp = state.replay;
+  if (!rp) return;
+  clearHold();
+  const seen = kind === 'live' && rp.endedAt ? Date.now() - rp.endedAt : 0;
+  const ms = Core.holdFor(kind, seen, (SPEEDS[state.speed] || SPEEDS.normal).k);
+  const hold = rp.hold = { kind, ms, start: Date.now() };
+  hold.timer = setTimeout(() => { if (state.replay === rp && rp.hold === hold) advance(); }, ms);
+  hold.tick = setInterval(holdTick, 250);
+  drawResult();
+}
+function clearHold(rp = state.replay) {
+  const h = rp && rp.hold;
+  if (!h) return;
+  clearTimeout(h.timer);
+  clearInterval(h.tick);
+  rp.hold = null;
+}
+function holdTick() {
+  const h = state.replay && state.replay.hold, el = $app.querySelector('.dr-secs');
+  if (h && el) el.textContent = Math.max(1, Math.ceil((h.start + h.ms - Date.now()) / 1000));
+}
+// Everything a replay has waiting: its playback, its catch-up and its countdown.
+function dropReplay(rp) {
+  if (!rp) return;
+  clearTimeout(rp.timer);
+  clearTimeout(rp.chaseT);
+  clearHold(rp);
+}
+// On to the next deal: the one being played when following live, else the next of the pairing.
+function advance() {
+  const v = state.view, rp = state.replay;
+  if (!v || !rp) return;
+  clearHold();
+  if (v.follow) {
+    const x = v.seq[v.follow.next];
+    if (!x) return;
+    state.followAt = { pair: v.pair, id: x.id, deal: x.deal };
+    state.carryLive = true;
+    route({ soft: true });
+    return;
+  }
+  state.carry = !!rp.playing;
+  if (!goSeq(v.pos + 1)) { state.carry = false; stopPlay(); }
+}
+
+// Following live. News of the deal on screen is played forward one move at a time, so a hand that ended since
+// the last look still shows its last bets and its showdown before its result.
+const CHASE_MS = 1200;
+function chase() {
+  const rp = state.replay;
+  if (!rp) return;
+  clearTimeout(rp.chaseT);
+  if (!rp.follow || rp.playing) return;
+  if (rp.s >= rp.last) { arrive(); return; }
+  rp.chaseT = setTimeout(() => {
+    if (state.replay !== rp || !rp.follow || rp.playing) return;
+    const from = rp.shown || [], to = rp.frames[Math.min(rp.last, rp.s + 1)];
+    rp.s = Math.min(rp.last, rp.s + 1);
+    // one table at a time: once the play on screen is over, the view turns to the play that is still moving
+    const v = state.view, j = state.showPlay, other = 1 - j;
+    if (v && v.plays.length === 2 && !state.split && rp.mode !== 'sequence' && to.at[j] === from[j] && to.at[other] !== from[other]) {
+      const mine = v.plays[j].steps[to.at[j]];
+      if (!v.plays[j].steps.length || (mine && mine.done)) showPlay(other);
+    }
+    applyStep();
+    chase();
+  }, CHASE_MS);
+}
+// The replay has reached the latest moment of the deal on screen.
+function arrive() {
+  const v = state.view, rp = state.replay;
+  if (!v || !rp || rp.s < rp.last) return;
+  if (v.ended && !rp.revealed) {
+    rp.revealed = true;
+    rp.endedAt = Date.now();
+    if (v.suspense) { route({ soft: true }); return; }   // now the result counts on screen too
+  }
+  if (v.follow && v.ended && v.follow.next >= 0 && !rp.hold) startHold('live');
+  else drawResult();
+}
+const liveTip = on => on ? 'Following the match as it is played: when a deal ends, the view moves to the next one after a short countdown. Click to stay on this deal.'
+  : 'Go to the deal being played now and follow the match from there';
+const liveButton = on => `<button class="live-btn" aria-pressed="${on}" title="${liveTip(on)}"><span class="live-dot" aria-hidden="true"></span><span class="live-word">${on ? 'Live' : 'Go live'}</span></button>`;
+// Stop following: the deal on screen stays, whatever is played next. Anything the viewer does to the replay does it.
+function leaveLive() {
+  const v = state.view, rp = state.replay;
+  if (!v || !v.follow || !rp) return;
+  clearHold();
+  clearTimeout(rp.chaseT);
+  history.replaceState(null, '', matchLink(v.cur.id, v.pick));
+  state.followAt = null;
+  v.follow = null;
+  const b = $app.querySelector('.live-btn');
+  if (b) { b.setAttribute('aria-pressed', 'false'); b.title = liveTip(false); b.querySelector('.live-word').textContent = 'Go live'; }
+  drawResult();
+}
+function goLive() {
+  const v = state.view;
+  if (!v) return;
+  stopPlay();
+  dropReplay(state.replay);
+  state.followAt = null;
+  history.replaceState(null, '', matchLink(v.cur.id));
+  route({ soft: true });
+}
+
+// A play's result from one player's side, in chips; null while it has none.
+function playNet(p, pid) {
+  const r = p.log.find(e => e.kind === 'result');
+  return r ? r.net[p.m.config.players.indexOf(pid)] ?? 0 : null;
+}
+const RING = '<svg class="dr-ring" viewBox="0 0 24 24" aria-hidden="true"><circle class="track" cx="12" cy="12" r="9.5"/><circle class="arc" cx="12" cy="12" r="9.5" pathLength="100"/></svg>';
+function resultHtml(v, rp) {
+  const n = v.pos + 1, two = v.plays.length === 2;
+  const res = Core.dealResult(v.plays.map(p => playNet(p, v.L)));
+  const who = side => side === 'left' ? v.L : v.R;
+  let main;
+  if (v.failedHere) {
+    main = `<span class="dr-face bad" aria-hidden="true">!</span><div class="dr-main"><div class="dr-eyebrow">Deal ${n}</div>
+      <div class="dr-head">Stopped on an error</div><div class="dr-sub">Not counted in any total. Running the same plan again replays it.</div></div>`;
+  } else if (!res.done) {
+    main = `<span class="dr-face quiet" aria-hidden="true">–</span><div class="dr-main"><div class="dr-eyebrow">Deal ${n}</div>
+      <div class="dr-head">Not finished</div><div class="dr-sub">It stopped before both plays ended, so it is not counted.</div></div>`;
+  } else {
+    const part = (x, j) => {
+      const label = j ? 'Play 2 <span class="hide-xs">· swapped</span>' : 'Play 1';
+      const body = x.winner ? `${monogram(who(x.winner), 'xs')}<b>${short3(who(x.winner))}</b> <span class="amt">+${cash(Math.abs(x.net), v.bb)}</span>` : '<span class="amt even">even</span>';
+      return state.split ? `<span class="dr-play ${x.winner && x.winner === res.winner ? 'for' : ''}"><small>${label}</small>${body}</span>`
+        : `<button class="dr-play ${x.winner && x.winner === res.winner ? 'for' : ''}" data-res="show" data-j="${j}" aria-pressed="${state.showPlay === j}" title="Show this play at the table"><small>${label}</small>${body}</button>`;
+    };
+    const plays = two ? `<div class="dr-plays">${res.plays.map(part).join('')}</div>` : '';
+    main = res.winner
+      ? `<span class="dr-face win">${monogram(who(res.winner), 'lg')}</span><div class="dr-main"><div class="dr-eyebrow">Deal ${n} · result</div>
+          <div class="dr-head"><b>${short3(who(res.winner))}</b> wins the deal <span class="dr-amt">+${cash(Math.abs(res.net), v.bb)}</span></div>${plays}</div>`
+      : `<span class="dr-face even" aria-hidden="true">=</span><div class="dr-main"><div class="dr-eyebrow">Deal ${n} · result</div>
+          <div class="dr-head">An even deal</div>${plays || '<div class="dr-sub">No money changed hands.</div>'}</div>`;
+  }
+  const h = rp.hold, last = v.pos >= v.seq.length - 1, step = canStep(v);
+  const btn = (k, label, primary, tip = '') => `<button class="dr-btn ${primary ? 'primary' : ''}" data-res="${k}" ${tip ? `title="${tip}"` : ''}>${label}</button>`;
+  let next = '';
+  if (h) {
+    next = `<div class="dr-next hold">${RING}<span class="dr-count"><span>Next<span class="hide-xs"> deal</span> in <b class="dr-secs"></b>s</span></span>
+      <span class="dr-btns">${btn('stay', 'Stay here', false, 'Keep this deal on screen (Esc)')}${btn('next', 'Next deal <i aria-hidden="true">→</i>', true, 'Go to the next deal now (→)')}</span></div>`;
+  } else if (v.follow) {
+    next = `<div class="dr-next"><span class="dr-count wait"><span class="live-dot" aria-hidden="true"></span>Live · waiting for the next deal</span></div>`;
+  } else if (v.over && last) {
+    const f = v.final || {};
+    const line = !f.counted ? 'No deals were counted.' : f.lead ? `<b>${short3(f.lead)}</b> ${f.word} by <b class="gold">${f.amount}</b> over ${plural(f.counted, 'deal')}.` : `It finished even over ${plural(f.counted, 'deal')}.`;
+    next = `<div class="dr-next done"><span class="dr-count"><span class="dr-crown" aria-hidden="true">♛</span><span><b>That was the last deal.</b> ${line}</span></span>
+      <span class="dr-btns">${v.seq.length > 1 ? btn('first', '<i aria-hidden="true">↺</i> Watch from deal 1') : ''}<a class="dr-btn" href="${runLink(state.run)}">Standings</a></span></div>`;
+  } else if (v.canLive || step) {
+    next = `<div class="dr-next"><span class="dr-btns">${v.canLive ? btn('live', '<span class="live-dot" aria-hidden="true"></span>Back to live', !step, liveTip(false)) : ''}${step ? btn('next', 'Next deal <i aria-hidden="true">→</i>', true, 'Next deal (→)') : ''}</span></div>`;
+  }
+  return `<div class="dr-result ${v.failedHere ? 'bad' : !res.done ? 'quiet' : res.winner ? 'win' : 'even'}">${main}</div>${next}`;
+}
+// The result of the deal on screen, once the replay has reached its end; hidden before, so nothing is given away.
+function drawResult() {
+  const v = state.view, rp = state.replay, el = $app.querySelector('.deal-result');
+  if (!el || !v || !rp) return;
+  if (!(rp.s >= rp.last && v.ended && !v.suspense)) {
+    if (!el.hidden) { el.hidden = true; el.innerHTML = ''; el._sig = ''; }
+    rp.resultUp = false;
+    return;
+  }
+  const html = resultHtml(v, rp);
+  if (el._sig !== html) {
+    el._sig = html;
+    el.innerHTML = html;
+    el.hidden = false;
+    el.classList.toggle('in', !rp.resultUp);
+    rp.resultUp = true;
+    const arc = el.querySelector('.dr-ring .arc');
+    if (arc && rp.hold) { arc.style.animationDuration = `${rp.hold.ms}ms`; arc.style.animationDelay = `${rp.hold.start - Date.now()}ms`; }
+  }
+  holdTick();
+  // the last deal of a finished match: the final score takes its bow, once
+  if (v.over && v.pos >= v.seq.length - 1 && !state.cheered.has(v.pair)) {
+    state.cheered.add(v.pair);
+    $app.querySelector('.scorebar.final')?.classList.add('celebrate');
+  }
+}
+function resultClick(e) {
+  const b = e.target.closest('[data-res]'), v = state.view;
+  if (!b || !v) return;
+  const k = b.dataset.res;
+  if (k === 'stay') { if (v.follow) leaveLive(); else stopPlay(); }
+  else if (k === 'next') { if (state.replay?.hold || v.follow) advance(); else { stopPlay(); goSeq(v.pos + 1); } }
+  else if (k === 'live') goLive();
+  else if (k === 'show') { showPlay(Number(b.dataset.j)); drawResult(); }
+  else if (k === 'first') {
+    stopPlay();
+    state.carry = true;
+    if (v.pos === 0 || !goSeq(0)) { state.carry = false; startPlay(); }
+  }
+}
+// The page header's height: on a narrow phone it wraps to two rows, and the replay controls stick right under it.
+function topHeight() {
+  const h = document.querySelector('.top')?.offsetHeight || 56;
+  document.documentElement.style.setProperty('--top-h', h + 'px');
+  return h;
+}
+window.addEventListener('resize', topHeight);
+topHeight();
 // On a phone, watching brings the controls to the top, with the table right under them.
 function bringTableUp() {
   const mbody = $app.querySelector('.mbody');
@@ -2245,7 +2514,8 @@ function bringTableUp() {
   mbody.classList.add('playing');
   if (!phone()) return;
   const ctl = $app.querySelector('.controls');
-  if (ctl && ctl.getBoundingClientRect().top > 70) window.scrollTo({ top: Math.max(0, ctl.getBoundingClientRect().top + window.scrollY - 64), behavior: 'smooth' });
+  const head = topHeight();
+  if (ctl && ctl.getBoundingClientRect().top > head + 14) window.scrollTo({ top: Math.max(0, ctl.getBoundingClientRect().top + window.scrollY - head - 8), behavior: 'smooth' });
 }
 function startPlay() {
   const rp = state.replay;
@@ -2261,11 +2531,13 @@ function stopPlay() {
   const rp = state.replay;
   if (!rp) return;
   clearTimeout(rp.timer);
+  if (rp.hold && rp.hold.kind === 'replay') clearHold();
   if (rp.playing) { rp.playing = false; applyStep('keep'); }
 }
 function control(c) {
   const rp = state.replay;
   if (!rp) return;
+  leaveLive();
   if (c === 'play') return rp.playing ? stopPlay() : startPlay();
   stopPlay();
   if (c === 'start') setStep(0);

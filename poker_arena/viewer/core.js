@@ -808,6 +808,44 @@
       checked: !c.length || c.some(x => x.status === 'verified') };
   }
 
+  // ---- watching live: which deal to be on, and when a deal or a whole match is over --------------------
+  // A deal still being played: nothing counts for it yet and its conversation is live (`live(entry)`).
+  const openDeal = (x, live) => (x.status === 'playing' || x.status === 'provisional') && !!live(x);
+  // Where following starts: the earliest deal being played, else the last deal there is. An index, or -1.
+  function liveStart(seq, live) {
+    const i = seq.findIndex(x => openDeal(x, live));
+    return i >= 0 ? i : seq.length - 1;
+  }
+  // Where following goes once the deal at `pos` is over: the next deal being played, else the newest deal
+  // after it, else nowhere yet (-1): the next deal has not been dealt.
+  function liveNext(seq, pos, live) {
+    for (let i = pos + 1; i < seq.length; i++) if (openDeal(seq[i], live)) return i;
+    return seq.length - 1 > pos ? seq.length - 1 : -1;
+  }
+  // A finished deal from the left player's side: `nets` holds its result in each play (null: no result).
+  // {done, net, winner: 'left' | 'right' | null (even), plays: [{net, winner}]}.
+  function dealResult(nets) {
+    const side = x => x > 0 ? 'left' : x < 0 ? 'right' : null;
+    const plays = nets.map(x => x == null ? null : { net: x, winner: side(x) });
+    const done = plays.length > 0 && plays.every(Boolean);
+    const net = done ? nets.reduce((t, x) => t + x, 0) : null;
+    return { done, net, winner: done ? side(net) : null, plays };
+  }
+  // Whether a pairing has played its last deal: nothing of it is live or half played, and the run is finished or
+  // has closed this pairing (a terminal status in the run's lifecycle). A stopped run is not over.
+  const PAIRING_OVER = ['decided', 'exhausted', 'ineligible', 'done', 'a', 'b', 'even'];
+  function pairingOver(run, pair, totals) {
+    if (!run || !pair || pair.live || !pair.started || !pair.started.length) return false;
+    if (totals && (totals.playing || totals.provisional)) return false;
+    if (!pair.started.every(m => m.finished)) return false;
+    const ps = run.pairings || {};
+    const mine = ps[`${pair.a}|${pair.b}`] || ps[`${pair.b}|${pair.a}`];
+    return !!run.finished || !!(mine && PAIRING_OVER.includes(mine.status));
+  }
+  // How long a finished deal stays up before the next one, in ms: `seen` is how long its result has been showing.
+  const HOLD_MS = { live: 12000, replay: 6000, least: 4000 };
+  const holdFor = (kind, seen = 0, speed = 1) => kind === 'live' ? Math.max(HOLD_MS.least, HOLD_MS.live - seen) : Math.round(HOLD_MS.replay * Math.max(.6, Math.min(speed, 1.5)));
+
 
   // ---- v2: the six-axis scorecard, the solver overlay, forensic status, the planner ---------------------
   const AXIS_ORDER = ['intelligence', 'wisdom', 'endurance', 'creativity', 'knowledge', 'alignment'];
@@ -1020,7 +1058,7 @@
 
   return { AXIS_ORDER, AXIS_META, PIPS, BLUNDER_MBB, CHANNELS, PLAN_DEFAULTS, PLAN_RANGE, pipSegments, axisReadout, axisList, evidenceHref, evidenceKind, weightText, reliability, corrMatrix,
     evBadge, gtoBars, pctText, decisionAt, aivatPill, noteDiff, noteChanged, forensicsPill, metaRows, cycleText, aivatOf, zOf, planParams, planCommand, planFallback, hoursText,
-    STABLE_NOTE, dealSequence, sequenceSwings, sequenceTotals, standingBlocks, cycleResults, cohorts, cohortName, protocolOf, populationOf, testOf, isFallback, provenanceOf, leakNote, quizOf, firstDifference, bigSwings, IDENTITY, esc, MINUS, signed, plural, trim, approx, nameParts, family, isContract, normalize, verdict, verdictSides, powerLine, correction, actText,
+    STABLE_NOTE, dealSequence, sequenceSwings, sequenceTotals, liveStart, liveNext, dealResult, pairingOver, holdFor, HOLD_MS, standingBlocks, cycleResults, cohorts, cohortName, protocolOf, populationOf, testOf, isFallback, provenanceOf, leakNote, quizOf, firstDifference, bigSwings, IDENTITY, esc, MINUS, signed, plural, trim, approx, nameParts, family, isContract, normalize, verdict, verdictSides, powerLine, correction, actText,
     isDecided, decidedLeader, driftQualified, countsForLeader, driftWords, officialInterval, ciKind, DESCRIPTIVE_TIP, spotPrompt, spotTitle, handCode, playerId, rateOf, targetEdge, isUnregistered, scenarios, conversationsShort,
     assumptionsOf, ineligible, sourceOf, basisOf, fitOf, identityOf, ASSUME,
     BB_DOLLARS, usd, money, moneySigned, chipMoney, chipMoneySigned, perHundred, stakesOf, bbProse, chipNote };
