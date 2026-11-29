@@ -375,3 +375,122 @@ class TestAttempts(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+# A stand-in `opencode` that checks how it was launched and answers like `opencode run --format json`.
+FAKE_OPENCODE = r'''#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+assert args[0] == 'run' and '--standalone' in args and args[args.index('--format') + 1] == 'json', args
+assert args[args.index('--agent') + 1] == 'poker'
+extra = set(os.environ) - {'HOME', 'OPENCODE_DISABLE_AUTOUPDATE', 'OPENCODE_DISABLE_CLAUDE_CODE', 'PATH', 'TERM',
+                           'TMPDIR', 'LC_CTYPE'}                            # LC_CTYPE: set by this Python itself
+assert not extra, extra                                                    # nothing of the caller's: no keys
+root = os.path.dirname(os.getcwd())
+assert os.environ['HOME'] == os.path.join(root, 'home') and os.path.isdir(os.environ['HOME'])
+agent = open('.opencode/agents/poker.md').read()                           # the system prompt is the agent's
+assert 'SYSTEM PROMPT' in agent and 'action: shell' in agent and 'action: "*"' not in agent
+assert 'SYSTEM PROMPT' not in args[-1] and args[-2] == '--'              # a message may start with dashes
+sid = args[args.index('--session') + 1] if '--session' in args else 'ses_1'
+mode = os.environ.get('MODE') or (open(os.path.join(root, 'mode')).read() if os.path.exists(os.path.join(root, 'mode')) else '')
+def ev(t, **part):
+    print(json.dumps({'type': t, 'timestamp': 1, 'sessionID': sid, 'part': {'sessionID': sid, **part}}))
+ev('step_start')
+if mode == 'limit':
+    print(json.dumps({'type': 'error', 'sessionID': sid, 'error': {'type': 'provider.free-limit', 'status': 429,
+          'message': 'Free usage limit reached. Connect a provider.', 'retryAfterMs': 8092000}}))
+    sys.exit(1)
+if mode == 'tool':
+    ev('tool_use', tool='shell', state={'status': 'completed', 'input': {'command': 'ls'}, 'output': ''})
+ev('reasoning', text='thinking it over')
+ev('text', text=json.dumps({'model': args[args.index('--model') + 1], 'resumed': '--session' in args,
+                            'said': args[-1][-20:]}))
+ev('step_finish', reason='stop', cost=0, tokens={'input': 10, 'output': 2, 'reasoning': 3, 'cache': {'read': 1}})
+'''
+# A stand-in sandbox: checks it was given a profile that cages the seat, then runs the command.
+FAKE_SANDBOX = r'''#!/usr/bin/env python3
+import os, sys
+assert sys.argv[1] == '-f', sys.argv
+profile = open(sys.argv[2]).read()
+root = os.path.dirname(sys.argv[2])
+assert '(deny file-write*)' in profile and f'(allow file-write* (subpath "{root}")' in profile, profile
+assert '(deny file-read* (subpath "' in profile
+os.execv(sys.argv[3], sys.argv[3:])
+'''
+
+
+class TestOpenCode(OnPath):
+    MODEL = 'opencode/deepseek-v4.1-flash-free'
+
+    def backend(self, **kw):
+        from poker_arena.backends import OpenCodeCLI
+        d = self.install('opencode', FAKE_OPENCODE)
+        box = d / 'sandbox-exec'
+        box.write_text(FAKE_SANDBOX)
+        box.chmod(box.stat().st_mode | stat.S_IEXEC)
+        old = OpenCodeCLI.SANDBOX
+        OpenCodeCLI.SANDBOX = str(box)
+        self.addCleanup(setattr, OpenCodeCLI, 'SANDBOX', old)
+        os.environ['OPENROUTER_API_KEY'] = 'sk-must-not-reach-the-cli'
+        self.addCleanup(os.environ.pop, 'OPENROUTER_API_KEY', None)
+        return make_backend('opencode', 'SYSTEM PROMPT', **{'model': self.MODEL, 'effort': 'high', 'retries': 0, **kw})
+
+    def mode(self, be, mode):
+        Path(be.folder(), 'mode').write_text(mode)
+
+    def test_caged_launch_variant_and_resume(self):
+        be = self.backend()
+        r1 = asyncio.run(be.send('--- Hand 1: first turn'))
+        said = json.loads(r1.text)
+        self.assertEqual(said, {'model': self.MODEL + '#high', 'resumed': False, 'said': '--- Hand 1: first turn'[-20:]})
+        self.assertEqual((be.session, r1.thinking, r1.meta['audit']), ('ses_1', 'thinking it over', 'verified'))
+        self.assertEqual(r1.usage, {'input': 10, 'output': 2, 'reasoning': 3, 'cost': 0})
+        self.assertEqual(r1.meta['identity_match'], 'unattested')    # opencode names no answering model
+        self.assertEqual(r1.meta['argv'][1], '-f')                   # the record shows the sandbox it ran under
+        self.assertNotIn('tool_use', r1.meta)
+        self.assertTrue(json.loads(asyncio.run(be.send('second turn')).text)['resumed'])
+        self.assertIn('sandbox-exec', be.protocol()['tool_policy']['restriction'])
+
+    def test_no_effort_means_the_models_default(self):
+        be = self.backend(effort=None)
+        self.assertEqual(json.loads(asyncio.run(be.send('hi')).text)['model'], self.MODEL)
+
+    def test_a_tool_attempt_is_reported_and_the_raw_output_says_the_same(self):
+        from poker_arena.backends import verify_call
+        be = self.backend()
+        self.mode(be, 'tool')
+        r = asyncio.run(be.send('hi'))
+        self.assertEqual([(t['type'], t['name']) for t in r.meta['tool_use']], [('tool_use', 'shell')])
+        call = {'output': r.text, 'tool_use': r.meta['tool_use'], 'audit': r.meta['audit'],
+                'requested_model': self.MODEL, 'identity_match': 'unattested'}
+        self.assertEqual(verify_call('opencode', call, r.meta['raw'])['status'], 'verified')
+        self.assertEqual(verify_call('opencode', {**call, 'tool_use': []}, r.meta['raw'])['status'], 'inconsistent')
+
+    def test_the_free_limit_is_a_rate_limit_with_its_own_wait(self):
+        from poker_arena.backends import RATE_LIMIT, limit_text, retry_wait
+        be = self.backend(max_wait=0)
+        self.mode(be, 'limit')
+        with self.assertRaises(BackendError) as cm:
+            asyncio.run(be.send('hi'))
+        self.assertTrue(str(cm.exception).startswith('opencode: {"type": "provider.free-limit"'), str(cm.exception))
+        raw = cm.exception.meta['failed_attempts'][0]['raw']
+        said = limit_text(raw, str(cm.exception))
+        self.assertTrue(RATE_LIMIT.search(said))
+        self.assertEqual(retry_wait(said), 8092)
+
+    def test_only_free_opencode_models(self):
+        from poker_arena.backends import OpenCodeCLI
+        for bad in (None, 'gpt-6-luna', 'openrouter/deepseek/deepseek-v4.1-flash', 'opencode/gpt-6.1-sol',
+                    'opencode/big-pickle', 'opencode/x-free --model openai/gpt', 'opencode-go/x-free'):
+            with self.assertRaises(ValueError, msg=bad):
+                make_backend('opencode', 'SYS', model=bad)
+        self.assertIsNone(OpenCodeCLI.model_problem('opencode/nemotron-3.5-super-vl-free'))
+
+    def test_without_the_sandbox_nothing_is_launched(self):
+        from poker_arena.backends import OpenCodeCLI
+        be = self.backend()
+        OpenCodeCLI.SANDBOX = '/nonexistent/sandbox-exec'
+        with self.assertRaises(BackendError) as cm:
+            asyncio.run(be.send('hi'))
+        self.assertIn('sandbox', str(cm.exception))
+        self.assertFalse(be.last_call.get('launched'))
