@@ -1413,48 +1413,76 @@ def _one_thread():
         os.environ[k] = '1'
 
 
-def matchup_quality(base: Path, solver='dcfr', workers=None) -> dict:
-    """Per pairing and player, what each verified decision cost by the solver (`solver.evaluate_hand`, the
-    same reading the Watch page shows): decisions, EV loss and blunders by street, how many readings came from the
-    solver itself, and the five costliest decisions with the hand they were in. The hands are solved in parallel
-    worker processes (all CPUs but one), since a 300-hand run takes minutes on one."""
+def _solver_stamp() -> str:
+    """The solver's code as it is on disk: a hand solved by other code is solved again."""
+    import hashlib
+    pkg = Path(__file__).parent
+    return hashlib.sha256(b''.join((pkg / f).read_bytes() for f in ('solver.py', 'cards.py'))).hexdigest()[:12]
+
+
+def matchup_quality(base: Path, solver='dcfr', workers=None, memo: Path | None = None) -> dict:
+    """For a run with one pairing (the only kind the standings show this for), per player, what each verified
+    decision cost by the solver (`solver.evaluate_hand`, the same reading the Watch page shows): decisions, EV loss
+    and blunders by street, how many readings came from the solver itself, and the five costliest decisions with the
+    hand they were in. The hands are solved in parallel worker processes (all CPUs but one), since a 300-hand run
+    takes minutes on one. With `memo` (a file) a hand solved before is read from it, so a run still being played
+    costs only its new hands each time, not the whole run again."""
     import concurrent.futures as cf
+    import hashlib
     import multiprocessing as mp
-    jobs, meta = [], []
+    convs = list(_conversations(base))
+    if len({(c[0], c[1]) for c in convs}) != 1:
+        return {'pairings': [], 'solver': solver, 'skipped': 'worked out for a run with exactly one pairing'}
+    stamp = _solver_stamp()
+    known = (_json(memo) or {}) if memo else {}
+    known = known.get('hands', {}) if known.get('stamp') == stamp and known.get('solver') == solver else {}
+    items = []
     pools: dict = {}
-    for a, b, cid, deals, seat_a, bb, stack, plays, cfgs in _conversations(base):
+    for a, b, cid, deals, seat_a, bb, stack, plays, cfgs in convs:
         P = pools.setdefault((a, b), {p: {'streets': {}, 'worst': [], 'decisions': 0, 'loss_mbb': 0.0, 'solver': 0}
                                      for p in (a, b)})
         evs = [play_events(base / x)['by'] for x in plays]
         for j in (0, 1):
-            ks = [k for k, _, _ in deals]
-            hs = [h1 if j == 0 else h2 for _, h1, h2 in deals]
-            for i in range(0, len(ks), 25):   # small jobs keep every worker busy to the end
-                jobs.append((hs[i:i + 25], [evs[j].get(k, []) for k in ks[i:i + 25]], solver))
-                meta.append((P, cfgs[j]['players'], plays[j], ks[i:i + 25]))
+            for k, h1, h2 in deals:
+                h, ev = (h1, h2)[j], evs[j].get(k, [])
+                hk = hashlib.sha256(json.dumps([h, ev], sort_keys=True, separators=(',', ':')).encode()).hexdigest()[:24]
+                items.append((P, cfgs[j]['players'], plays[j], k, h, ev, hk))
+    todo = [x for x in items if x[6] not in known]
+    jobs = [([x[4] for x in todo[i:i + 25]], [x[5] for x in todo[i:i + 25]], solver)
+            for i in range(0, len(todo), 25)]   # small jobs keep every worker busy to the end
     n = workers or max(1, min(len(jobs), (os.cpu_count() or 2) - 1))
     if n > 1 and len(jobs) > 1:
         with cf.ProcessPoolExecutor(n, mp_context=mp.get_context('spawn'), initializer=_one_thread) as ex:
             results = list(ex.map(_quality_hands, jobs))
     else:
         results = [_quality_hands(j) for j in jobs]
-    for (P, players, play, ks), res in zip(meta, results):
-        for k, decisions in zip(ks, res):
-            for seat, street, loss, blunder, source, taken, best, pot_bb in decisions:
-                if not isinstance(seat, int) or seat >= len(players) or loss is None:
-                    continue
-                q = P[players[seat]]
-                loss = float(loss)
-                st = q['streets'].setdefault(street or 'preflop', {'decisions': 0, 'loss_mbb': 0.0, 'blunders': 0})
-                st['decisions'] += 1
-                st['loss_mbb'] += loss
-                st['blunders'] += blunder
-                q['decisions'] += 1
-                q['loss_mbb'] += loss
-                q['solver'] += source != 'heuristic'
-                q['worst'].append({'play': play, 'hand': k, 'street': street, 'loss_mbb': loss, 'taken': taken,
-                                   'best': best, 'pot_bb': pot_bb, 'source': source})
-                q['worst'] = sorted(q['worst'], key=lambda w: -w['loss_mbb'])[:5]
+    for x, decisions in zip(todo, (d for res in results for d in res)):
+        known[x[6]] = [list(d) for d in decisions]
+    if memo and todo:
+        try:
+            memo.parent.mkdir(exist_ok=True)
+            tmp = memo.with_suffix('.tmp')
+            tmp.write_text(json.dumps({'stamp': stamp, 'solver': solver, 'hands': {x[6]: known[x[6]] for x in items}},
+                                      separators=(',', ':')))
+            tmp.replace(memo)
+        except OSError:
+            pass   # a read-only root solves again next time
+    for P, players, play, k, _, _, hk in items:
+        for seat, street, loss, blunder, source, taken, best, pot_bb in known[hk]:
+            if not isinstance(seat, int) or seat >= len(players) or loss is None:
+                continue
+            q = P[players[seat]]
+            loss = float(loss)
+            st = q['streets'].setdefault(street or 'preflop', {'decisions': 0, 'loss_mbb': 0.0, 'blunders': 0})
+            st['decisions'] += 1
+            st['loss_mbb'] += loss
+            st['blunders'] += bool(blunder)
+            q['decisions'] += 1
+            q['loss_mbb'] += loss
+            q['solver'] += source != 'heuristic'
+            q['worst'].append({'play': play, 'hand': k, 'street': street, 'loss_mbb': loss, 'taken': taken,
+                               'best': best, 'pot_bb': pot_bb, 'source': source})
+            q['worst'] = sorted(q['worst'], key=lambda w: -w['loss_mbb'])[:5]
     out = []
     for (a, b), P in sorted(pools.items()):
         for q in P.values():
@@ -1471,7 +1499,7 @@ def _compute_report_in_child(root: str, run, players_file: str, labels: dict):
 
 def _compute_quality_in_child(root: str, run, players_file: str, labels: dict):
     base = Path(root) if run in (None, '', '.') else (Path(root) / run).resolve()
-    return matchup_quality(base)
+    return matchup_quality(base, memo=Path(root) / CACHE_DIR / f'quality-hands-{key(run or ".")}.json')
 
 CALLS_PER_HAND = 5.0      # model decisions per hand, both seats together, counting the occasional retry
 SECONDS_PER_CALL = 12.0   # a typical reasoning-model reply

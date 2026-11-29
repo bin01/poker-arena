@@ -44,6 +44,36 @@ class TestViewerReport(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
+    def test_play_quality_solves_each_hand_once(self):
+        """With a memo file a hand solved before is not solved again (a run still being played costs only its new
+        hands), and the answer is the same; without one pairing exactly, nothing is solved at all. The solver is
+        stood in for by a fixed reading of each hand, since solving 20 hands takes minutes."""
+        from unittest import mock
+        memo = self.root / 'cache' / 'quality-hands.json'
+        solved = []
+
+        def reading(job):
+            hands, events, solver = job
+            solved.extend(min(2, len(h['actions'])) for h in hands)
+            return [[(x['seat'], x['street'], 250.0 * (i + 1), i == 0, 'solved', x['action'], 'fold', 3.0)
+                     for i, x in enumerate(h['actions'][:2])] for h in hands]
+
+        with mock.patch.object(server, '_quality_hands', side_effect=reading):
+            first = server.matchup_quality(self.base, workers=1, memo=memo)
+        hands = self.P['totals']['hands']
+        self.assertEqual(len(solved), hands)
+        self.assertEqual(len(json.loads(memo.read_text())['hands']), hands)
+        players = first['pairings'][0]['players']
+        self.assertEqual(set(players), {'fake', 'rule'})
+        self.assertEqual(sum(q['decisions'] for q in players.values()), sum(solved))
+        self.assertEqual(sum(q['loss_mbb'] for q in players.values()), sum(250.0 if n == 1 else 750.0 for n in solved))
+        self.assertEqual(sum(s['blunders'] for q in players.values() for s in q['streets'].values()), hands)
+        with mock.patch.object(server, '_quality_hands', side_effect=AssertionError('a solved hand was solved again')):
+            self.assertEqual(server.matchup_quality(self.base, workers=1, memo=memo), first)
+            two = [('a', 'b', *[None] * 7), ('a', 'c', *[None] * 7)]
+            with mock.patch.object(server, '_conversations', return_value=two):
+                self.assertEqual(server.matchup_quality(self.base, workers=1)['pairings'], [])
+
     def test_totals_equal_the_ratings(self):
         r = ratings(self.base, boot=50)
         rp = next(p for p in r['pairings'] if {p['a'], p['b']} == {self.P['a'], self.P['b']})

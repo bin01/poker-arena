@@ -40,6 +40,7 @@ function ratingsLater(run, delay = 0) {
     if (state.run !== run) return;
     if (!raw) { ratingsLater(run, PENDING_POLL); return; }
     const changed = !before || (before.cache && raw.cache && before.cache.computed !== raw.cache.computed) || (!before.cache !== !raw.cache);
+    if (changed) for (const kind in extraStale) extraStale[kind].add(run);   // new hands: the two-player report is behind too
     if (changed && !state.replay?.playing) route({ soft: true });
     if (!ratingsUpToDate(raw)) ratingsLater(run, STALE_POLL);
   }, delay);
@@ -545,31 +546,50 @@ function outcomes(rt) {
 // results, deal-paired bootstrap ranges and where the money came from; /api/quality: what each decision cost
 // by the solver). Neither is awaited for long: the page renders without them and fills in when they arrive.
 const extraStore = { report: new Map(), quality: new Map() };
+const extraStale = { report: new Set(), quality: new Set() };   // runs whose ratings have moved on since the answer here
 const extraTimers = {};
 async function fetchExtra(kind, run) {
   let raw;
+  extraStale[kind].delete(run);
   try { raw = await api(kind, ['run', run]); } catch (e) { raw = { error: String(e.message || e) }; }
   if (raw && raw.pending) return null;
   extraStore[kind].set(run, raw);
   return raw;
 }
+// An answer the server computed from the records as they are now (its cache says so), or one that cannot improve.
+const extraUpToDate = raw => !!raw && (!!raw.error || !raw.cache || raw.cache.fresh || !!raw.cache.error);
 const onBoard = run => state.run === run && !state.page.split('/')[2];
 function extraLater(kind, run, delay) {
   clearTimeout(extraTimers[kind]);
   extraTimers[kind] = setTimeout(async () => {
     if (!onBoard(run)) return;
+    const before = extraStore[kind].get(run);
     const raw = await fetchExtra(kind, run);
     if (!onBoard(run)) return;
     if (!raw) { extraLater(kind, run, PENDING_POLL * 2); return; }
-    if (!state.replay?.playing) route({ soft: true });
+    const changed = !before || !!before.error !== !!raw.error || (before.cache || {}).computed !== (raw.cache || {}).computed;
+    if (changed && !state.replay?.playing) route({ soft: true });   // the re-render asks again if this answer is behind
+    else if (!extraUpToDate(raw)) extraLater(kind, run, STALE_POLL);
   }, delay);
 }
 // The report for this run, waiting briefly for a cached answer; null while the server is still computing it.
 async function huExtras(run) {
-  const get = kind => extraStore[kind].has(run) ? Promise.resolve(extraStore[kind].get(run))
-    : once(kind + '|' + run, () => fetchExtra(kind, run)).then(x => { if (!x) extraLater(kind, run, PENDING_POLL); return x; });
-  const [report, quality] = await Promise.all([get('report'), Promise.race([get('quality'), new Promise(r => setTimeout(() => r(undefined), 50))])]);
-  return { report, quality: quality === undefined ? extraStore.quality.get(run) ?? null : quality };
+  const get = kind => {
+    if (!extraStore[kind].has(run)) return once(kind + '|' + run, () => fetchExtra(kind, run)).then(x => { if (!x) extraLater(kind, run, PENDING_POLL); else if (!extraUpToDate(x)) extraLater(kind, run, STALE_POLL); return x; });
+    const had = extraStore[kind].get(run);
+    // shown at once from the last answer; one that is behind the run (new hands since, or the server still
+    // recomputing) is asked for again, and the page fills in when the new one differs
+    if (extraStale[kind].has(run)) extraLater(kind, run, 0);
+    else if (!extraUpToDate(had)) extraLater(kind, run, STALE_POLL);
+    return Promise.resolve(had);
+  };
+  const slow = get('quality');
+  const [report, quality] = await Promise.all([get('report'), Promise.race([slow, new Promise(r => setTimeout(() => r(undefined), 50))])]);
+  if (quality !== undefined) return { report, quality };
+  // the page goes ahead without an answer that takes longer than a moment, and fills it in when it lands
+  const had = extraStore.quality.get(run) ?? null;
+  slow.then(x => { if (x && x !== had && onBoard(run) && !state.replay?.playing) route({ soft: true }); });
+  return { report, quality: had };
 }
 
 const watchDeal = (cid, k) => matchLink(`${state.run}/${cid}`, k);
@@ -585,13 +605,20 @@ function huVerdict(P, up, rp) {
   const mean = Math.abs(T.aivat_bb100), need = mean > 0.5 && T.aivat_se ? Math.ceil(T.deals * (1.96 * T.aivat_se / mean) ** 2) : null;
   const deals = plural(T.deals, 'deal');
   let tone, text;
+  // a range that clears zero by less than a twentieth of its own width would not clear it under another equally
+  // reasonable interval (a t interval, another bootstrap draw), so it is not called clear
+  const edge = iv ? Math.min(Math.abs(iv[0]), Math.abs(iv[1])) / (iv[1] - iv[0] || 1) : 0;
   if (!T.net_chips && !T.aivat_bb100) { tone = 'open'; text = `Level after ${deals}.`; }
-  else if (iv && iv[0] > 0) {
+  else if (iv && (iv[0] > 0 || iv[1] < 0) && edge < 0.05) {
+    tone = 'open';
+    const who = iv[0] > 0 ? ahead : behind;
+    text = `${iv[0] > 0 ? `With luck taken out, ${plain(who)} is still ahead, but only just` : `${plain(ahead)} won the money, but with luck taken out ${plain(who)} did slightly better`}: the range, ${ivText(iv)} bb/100, stops right at zero. A lean towards ${plain(who)}, not a settled result.`;
+  } else if (iv && iv[0] > 0) {
     tone = 'lean';
-    text = `With luck taken out, ${plain(ahead)} still comes out ahead, and the whole range is above zero: the better result in these hands.`;
+    text = `With luck taken out, ${plain(ahead)} still comes out ahead, and the whole range (${ivText(iv)} bb/100) is above zero: the better result in these hands.`;
   } else if (iv && iv[1] < 0) {
     tone = 'flip';
-    text = `${plain(ahead)} won the money, but with luck taken out ${plain(behind)} did better, and the whole range is below zero.`;
+    text = `${plain(ahead)} won the money, but with luck taken out ${plain(behind)} did better, and the whole range (${ivText(iv)} bb/100) is below zero.`;
   } else {
     tone = 'open';
     text = `Too close to call. With luck taken out, the range runs from ${ivText(iv)} bb/100, which includes zero${need ? `; telling apart an edge this size would take ${need > 100000 ? 'more than 100,000' : `roughly ${need.toLocaleString('en-US')}`} deals, not ${T.deals}` : ''}.`;
@@ -605,6 +632,7 @@ function huResult(P, rp, bb) {
   const T = P.totals, up = T.net_chips >= 0, ahead = up ? P.a : P.b;
   const o = x => up ? x : -x;
   const v = huVerdict(P, up, rp);
+  const over = !!(state.runs.find(x => x.run === state.run) || {}).finished;
   const cs = rp && (rp.ci_official || rp.cs);
   const csIv = cs && (Array.isArray(cs) ? cs : cs.interval || null);
   const csUp = csIv && (rp.a === P.a ? up : !up);
@@ -614,21 +642,25 @@ function huResult(P, rp, bb) {
       <span class="hu-k">${label}</span><b class="${cls(x)}">${bbRate(x)}<small> bb/100</small></b>
       <span class="hu-iv">${iv ? ivText(iv) : ''}</span></div>`;
   const head = T.net_chips
-    ? `${monogram(ahead, 'lg')}<div><h2 class="hu-who">${name(ahead)} <span>finished</span> <b class="pos">${cash(Math.abs(T.net_chips), bb)}</b> <span>ahead</span></h2>
-       <p class="hu-sub">over ${plural(T.hands, 'hand')} (${plural(T.deals, 'deal')}, each played from both seats) against ${name(up ? P.b : P.a)}</p></div>`
+    ? `${monogram(ahead, 'lg')}<div><h2 class="hu-who">${name(ahead)} <span>${over ? 'finished' : 'is'}</span> <b class="pos">${cash(Math.abs(T.net_chips), bb)}</b> <span>ahead</span></h2>
+       <p class="hu-sub">${over ? 'over' : 'after'} ${plural(T.hands, 'hand')} (${plural(T.deals, 'deal')}, each played from both seats) against ${name(up ? P.b : P.a)}</p></div>`
     : `<div><h2 class="hu-who">Level after ${plural(T.hands, 'hand')}</h2></div>`;
+  // no hand went all in before the last card: the all-in adjusted result is the result as played, so it is not
+  // shown as a second number
+  const allIns = P.deals.reduce((n, r) => n + (r[6] || 0), 0);
   return `<section class="hu-result" data-bench="result" aria-labelledby="hu-h">
     <div class="hu-head" id="hu-h">${head}</div>
-    <div class="hu-tiles">
+    <div class="hu-tiles ${allIns ? '' : 'two'}">
       ${tile('As played', o(T.raw_bb100), flipIv(T.raw_boot95, up), 'Big blinds won per 100 hands, as played.')}
-      ${tile('All-in adjusted', o(T.ev_bb100), flipIv(T.ev_boot95, up), 'All-in EV: when the money went in before the last card, each player is credited their chance of winning the pot instead of the actual result.')}
-      ${tile('Luck-adjusted (AIVAT)', o(T.aivat_bb100), flipIv(T.aivat_boot95, up), 'AIVAT: removes the luck of every card dealt, using a solver, so what is left is mostly the effect of the decisions. Unbiased, and much less noisy than the actual result.', true)}
+      ${allIns ? tile('All-in adjusted', o(T.ev_bb100), flipIv(T.ev_boot95, up), 'All-in EV: when the money went in before the last card, each player is credited their chance of winning the pot instead of the actual result.') : ''}
+      ${tile('Luck-adjusted (AIVAT)', o(T.aivat_bb100), flipIv(T.aivat_boot95, up), 'AIVAT: takes out the luck of the cards (the hands dealt, the flop, the turn and the river), each measured by how much it moved the players\' chances of winning the pot. What is left is mostly the effect of the decisions. Unbiased, and less noisy than the actual result.', true)}
     </div>
     <p class="hu-verdict ${v.tone}">${esc(v.text)}</p>
     <p class="hu-status">${esc(v.status)}</p>
     <details class="hu-how"><summary>How these numbers are worked out</summary><p class="hu-note">The small figures under each number are 95% bootstrap ranges over the ${T.deals} deals (both seats of a deal kept together), computed as if the number of deals had been fixed in advance.
-      ${csO ? `The anytime-valid range, which stays valid whenever play stops, is ${ivText(csO)} bb/100${wide ? ': far too wide to tell these two apart yet' : ''}.` : ''}
-      All-in adjusted credits each player their chance of winning whenever the money went in before the last card. AIVAT, computed with a solver, removes the luck of every card dealt, so what is left is mostly the effect of the decisions.</p></details>
+      ${!csO ? '' : wide ? `The anytime-valid range, the one that stays valid whenever play stops, cannot tell these two apart after ${plural(T.deals, 'deal')}.` : `The anytime-valid range, the one that stays valid whenever play stops, is ${ivText(csO)} bb/100.`}
+      ${allIns ? 'All-in adjusted credits each player their chance of winning whenever the money went in before the last card.' : 'No hand went all in before the last card, so an all-in adjusted result would be the same as the result as played and is not shown.'}
+      AIVAT takes out the luck of the cards (the hands dealt, the flop, the turn and the river), each measured by how much it moved the players' chances of winning the pot, so what is left is mostly the effect of the decisions.</p></details>
   </section>`;
 }
 
@@ -637,7 +669,8 @@ function huGraph(P, bb) {
   const up = P.totals.net_chips >= 0, o = x => up ? x : -x;
   const rows = P.deals, n = rows.length;
   if (n < 2) return '';
-  const series = [['raw', 2, 'As played'], ['aivat', 4, 'Luck-adjusted (AIVAT)'], ['ev', 3, 'All-in adjusted']].map(([k, j, label]) => {
+  const allIns = rows.some(r => r[6]);
+  const series = [['raw', 2, 'As played'], ['aivat', 4, 'Luck-adjusted (AIVAT)'], ...(allIns ? [['ev', 3, 'All-in adjusted']] : [])].map(([k, j, label]) => {
     let s = 0;
     return { k, label, ys: [0, ...rows.map(r => (s += o(r[j])))] };
   });
@@ -649,13 +682,14 @@ function huGraph(P, bb) {
   const path = ys => ys.map((y, i) => `${i ? 'L' : 'M'}${X(i).toFixed(1)} ${Y(y).toFixed(1)}`).join('');
   const end = s => s.ys[n];
   const swings = rows.map((r, i) => ({ i, r, x: Math.abs(r[2]) })).sort((a, b) => b.x - a.x).slice(0, 5);
+  const room = (hi - lo) * 0.12;   // closer to $0 than this and two labels would overlap
   const label = (y, cls2) => `<span class="hu-y ${cls2}" style="top:${(Y(y) / H * 100).toFixed(1)}%">${signedCash(y, bb)}</span>`;
   const leader = up ? P.a : P.b;
   return `<section class="hu-graph" aria-labelledby="hu-g">
-    <div class="hu-sec-head"><h3 id="hu-g">${name(leader, { effort: false })}'s running total</h3>
+    <div class="hu-sec-head"><h3 id="hu-g">Running total for ${name(leader)}</h3>
       <span class="hu-legend">${series.map(s => `<span class="lg lg-${s.k}"><i></i>${s.label} <b class="${cls(end(s))}">${signedCash(end(s), bb)}</b></span>`).join('')}</span></div>
     <div class="hu-plot" data-n="${n}">
-      ${label(hi - pad, 'hy-hi')}${lo + pad < 0 && hi - pad > 0 ? label(0, 'hy-0') : ''}${label(lo + pad, 'hy-lo')}
+      ${hi - pad > room ? label(hi - pad, 'hy-hi') : ''}${label(0, 'hy-0')}${-(lo + pad) > room ? label(lo + pad, 'hy-lo') : ''}
       <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Running total over ${n} deals: as played ${esc(signedCash(end(series[0]), bb))}, with luck removed ${esc(signedCash(end(series[1]), bb))}. Tap the graph to open a deal.">
         <line class="hu-zero" x1="0" x2="${W}" y1="${Y(0)}" y2="${Y(0)}"/>
         ${series.slice().reverse().map(s => `<path class="hu-line hu-${s.k}" d="${path(s.ys)}"/>`).join('')}
@@ -721,20 +755,21 @@ function huPlay(P, raw, qual, bb) {
   let quality;
   if (q) {
     const pq = p => q.players[p] || {};
-    quality = `<tr class="hu-qhead"><th scope="row">Gives up per decision, by the solver <span class="soft">(lower is better)</span></th>${ps.map(p => `<td class="num"><b>${cost(pq(p))}</b></td>`).join('')}</tr>`
+    quality = `<tr class="hu-qhead"><th scope="rowgroup" colspan="3">Given up per decision, by the solver <span class="soft">(lower is better)</span></th></tr>
+      <tr><th scope="row">All streets</th>${ps.map(p => `<td class="num"><b>${cost(pq(p))}</b></td>`).join('')}</tr>`
       + STREETS.map(s => `<tr class="hu-street"><th scope="row">${s[0].toUpperCase() + s.slice(1)}</th>${ps.map(p => `<td class="num">${cost((pq(p).streets || {})[s])}</td>`).join('')}</tr>`).join('');
-  } else quality = `<tr><th scope="row">Gives up per decision, by the solver</th><td colspan="2" class="soft">${qual && qual.error ? 'Not available for this run.' : 'Working out what each decision cost…'}</td></tr>`;
+  } else quality = `<tr class="hu-qhead"><th scope="row">Given up per decision, by the solver</th><td colspan="2" class="soft">${qual && qual.error ? 'Not available for this run.' : 'Working out what each decision cost…'}</td></tr>`;
   const mistakes = q ? `<div class="hu-mistakes">${ps.map(p => {
     const ws = (q.players[p] || {}).worst || [];
-    return `<div><h4>${name(p, { effort: false })}: costliest decisions</h4>${ws.length ? `<ol>${ws.map(w => {
+    return `<div><h4>Costliest decisions by ${name(p)}</h4>${ws.length ? `<ol>${ws.map(w => {
       const cid = w.play.split('/').slice(0, -1).join('/');
       return `<li><a href="${watchDeal(cid, w.hand)}">Deal ${w.hand + 1}, ${esc(w.street || '')}</a>: ${esc(actWord(w.taken))}, where the solver would ${esc(bestWord(w.best))}.
-        <b class="neg">${money(w.loss_mbb / 1000)}</b>${w.pot_bb != null ? ` <span class="soft">in a ${money(w.pot_bb)} pot</span>` : ''}</li>`;
+        <b class="neg">${money(w.loss_mbb / 1000)}</b> given up${w.pot_bb != null ? `<span class="soft">, pot ${money(w.pot_bb)}</span>` : ''}</li>`;
     }).join('')}</ol>` : '<p class="soft">None recorded.</p>'}</div>`;
   }).join('')}</div>` : '';
   return `<section class="hu-play" aria-labelledby="hu-p">
     <div class="hu-sec-head"><h3 id="hu-p">How each model played</h3></div>
-    <table class="hu-t"><thead><tr><th scope="col"><span class="sr">Measure</span></th>${ps.map(p => `<th scope="col">${name(p, { effort: false })}</th>`).join('')}</tr></thead>
+    <table class="hu-t"><thead><tr><th scope="col"><span class="sr">Measure</span></th>${ps.map(p => `<th scope="col">${name(p)}</th>`).join('')}</tr></thead>
       <tbody>${rows.join('')}${quality}</tbody></table>
     <p class="hu-note">The first six rows are style, not skill; small numbers are the counts behind each rate. The solver rows are the expected value each model gave up at its decisions, as the Watch page reads them${q ? '' : ' (being computed now)'}.</p>
     ${mistakes}
@@ -766,9 +801,9 @@ function huMoney(P, bb) {
       <b class="${cls(v)}">${signedCash(v, bb)}</b></li>`;
   };
   return `<section class="hu-money" aria-labelledby="hu-m">
-    <div class="hu-sec-head"><h3 id="hu-m">Where ${name(leader, { effort: false })}'s money came from</h3></div>
+    <div class="hu-sec-head"><h3 id="hu-m">Where the money came from for ${name(leader)}</h3></div>
     <div class="hm-grid">${groups.map(([title, keys, data, map]) => data ? `<div><h4>${title}</h4><ul>${keys.map(([k, label]) => bar(label, data[map(k)])).join('')}</ul></div>` : '').join('')}</div>
-    <p class="hu-note">As played, before luck is taken out. The seat is ${name(leader, { effort: false })}'s.</p>
+    <p class="hu-note">As played, before luck is taken out. The seat is ${plain(leader)}'s.</p>
   </section>`;
 }
 

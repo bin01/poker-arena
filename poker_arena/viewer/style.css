@@ -2036,6 +2036,7 @@ button.dr-play[aria-pressed="true"] { border-color: rgba(var(--gold-rgb), .45); 
 .hu-who b { font-family: var(--sans); font-weight: 800; }
 .hu-sub { margin: 3px 0 0; color: var(--ink-3); font-size: 12.5px; }
 .hu-tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 12px 0 10px; }
+.hu-tiles.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .hu-tile { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--line); background: rgba(0, 0, 0, .18); cursor: help; min-width: 0; }
 .hu-tile.main { border-color: rgba(var(--gold-rgb), .45); background: rgba(var(--gold-rgb), .07); }
 .hu-k { font-size: 11px; font-weight: 700; letter-spacing: .04em; color: var(--ink-2); line-height: 1.25; }
@@ -2064,14 +2065,20 @@ button.dr-play[aria-pressed="true"] { border-color: rgba(var(--gold-rgb), .45); 
 .hu-swings ol, .hu-mistakes ol { margin: 4px 0 0; padding-left: 20px; font-size: 13px; line-height: 1.55; }
 .hu-two { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 14px; }
 .hu-two > section { border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); padding: 14px 16px; min-width: 0; }
-.scroll table.hu-t, .hu-t { width: 100%; min-width: 0; border-collapse: collapse; font-size: 13px; }
+.scroll table.hu-t, .hu-t { width: 100%; min-width: 0; border-collapse: collapse; font-size: 13px; table-layout: fixed; }
+.hu-t thead th:first-child { width: 30%; }
+.hu-t thead th + th { text-align: right; }
+.hu-t thead th { white-space: normal; overflow-wrap: anywhere; }
+.hu-t thead .nm { white-space: normal; }
+.hu-t thead .effort { white-space: nowrap; display: inline-block; }
 .hu-t thead th { text-transform: none; letter-spacing: 0; }
 .hu-t th, .hu-t td { padding: 6px 8px; border-bottom: 1px solid var(--line-soft); text-align: left; vertical-align: baseline; }
 .hu-t thead th { font-size: 12px; color: var(--ink-2); }
 .hu-t tbody th { font-weight: 500; color: var(--ink-2); cursor: help; }
 .hu-t td.num { text-align: right; white-space: nowrap; }
-.hu-t .nof { display: block; font-size: 10.5px; color: var(--ink-3); }
+.hu-t .nof { display: block; font-size: 10.5px; color: var(--ink-3); white-space: normal; }
 .hu-qhead th, .hu-qhead td { border-top: 1px solid var(--line); padding-top: 10px; }
+.hu-t tbody .hu-qhead th { color: var(--ink); font-weight: 600; cursor: default; }
 .hu-street th { padding-left: 20px; }
 .hu-mistakes { display: grid; gap: 10px; margin-top: 12px; }
 .hu-mistakes h4, .hm-grid h4 { margin: 0 0 4px; font-size: 12.5px; color: var(--ink-2); font-weight: 700; }
