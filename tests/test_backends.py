@@ -409,7 +409,9 @@ args = sys.argv[1:]
 assert args[0] == 'run' and '--standalone' in args and args[args.index('--format') + 1] == 'json', args
 assert args[args.index('--agent') + 1] == 'poker'
 extra = set(os.environ) - {'HOME', 'OPENCODE_DISABLE_AUTOUPDATE', 'OPENCODE_DISABLE_CLAUDE_CODE', 'PATH', 'TERM',
-                           'TMPDIR', 'LC_CTYPE'}                            # LC_CTYPE: set by this Python itself
+                           'TMPDIR', 'LC_CTYPE',                           # LC_CTYPE: set by this Python itself
+                           # set by macOS's own /usr/bin/python3 launcher (xcrun), not by the caller
+                           '__CF_USER_TEXT_ENCODING', 'SDKROOT', 'CPATH', 'LIBRARY_PATH', 'MANPATH'}
 assert not extra, extra                                                    # nothing of the caller's: no keys
 root = os.path.dirname(os.getcwd())
 assert os.environ['HOME'] == os.path.join(root, 'home') and os.path.isdir(os.environ['HOME'])
