@@ -1,0 +1,20 @@
+# Exhibition players. Reasoning display is off for the CLI models; the local model is served by Splash.
+[players.claude-opus-5-5-high-noreason]
+backend = "claude"
+model = "claude-opus-5-5"
+effort = "high"
+thinking_display = ""
+
+[players.gpt-6-2-sol-high-noreason]
+backend = "codex"
+model = "gpt-6.2-sol"
+effort = "high"
+summary = ""
+
+[players.inkling-2-mini-q4-high]
+backend = "openai_compat"
+base_url = "http://127.0.0.1:8000/v1"
+api_key_file = "~/Library/Application Support/Splash/lan-api-key"
+model = "unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M"
+effort = "high"
+timeout = 300

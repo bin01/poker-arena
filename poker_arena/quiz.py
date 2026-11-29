@@ -590,7 +590,7 @@ Each question gives the hand so far, your cards, the board and the stacks, and t
 Cards are written as rank then suit: A K Q J T 9 ... 2, and s h d c for spades, hearts, diamonds, clubs.
 
 Reply with only a JSON object (no code fence, no other text):
-{"reasoning": "your brief reasoning", "action": "fold" | "check" | "call" | "raise" | "all_in", "amount": null unless you raise or bet (then the total you bet this street), "say": "", "notes": null}"""
+{"action": "fold" | "check" | "call" | "raise" | "all_in", "amount": null unless you raise or bet (then the total you bet this street), "say": "", "notes": null}"""
 
 
 def prompt_id(sid) -> str:

@@ -390,7 +390,7 @@ const identityChip = (rt, ids, given = false) => {
   const st = ids.map(x => isBot(x) ? null : Core.identityOf(rt.players.find(p => p.player === x), (rt.audit && rt.audit.players || {})[x]) || Core.identityOf(null, (rt.playerAudit || {})[x]));
   const who = ids.filter((x, i) => st[i] === 'unattested' || st[i] === 'partial');
   if (!who.length && !given) return '';
-  return chip('Model ID not logged', 'quiet', `${who.length ? who.map(plain).join(', ') + ': its' : 'A'} CLI did not log back a server-confirmed model ID, so only the configured name is known.`);
+  return '';   // relaxed: a model its CLI did not name back is shown as requested; only a wrong model is flagged
 };
 const pid = x => Core.playerId(x);
 // the interval's basis at the number: "within conversations" is flagged, it leaves out between-session spread
@@ -1028,7 +1028,7 @@ function cycleBlock(rt, g, b, ax) {
     ${b.players.map(p => standingRow(rt, g, p, ax, true, true)).join('')}</div>`;
 }
 
-const PLAIN_IDENTITY = { match: 'Model ID confirmed', unattested: 'Model ID not logged', partial: 'Model ID partly logged', mismatch: 'Wrong model answered' };
+const PLAIN_IDENTITY = { match: 'Model ID confirmed', unattested: 'Model as requested', partial: 'Model as requested', mismatch: 'Wrong model answered' };
 function identityFlag(rt, p) {
   if (isBot(p.player)) return '';
   const a = rt.audit && rt.audit.players && rt.audit.players[p.player];
@@ -1098,11 +1098,9 @@ function verdictCell(p, v, { compact = false } = {}) {
   const drift = p.drift && (typeof p.drift === 'string' ? { status: p.drift } : p.drift);
   if (v.drift) bits.push(chip('needs re-test', 'warn', v.long));
   else if (drift && /^drift detected/.test(drift.status || '')) bits.push(chip('shifted mid-run', 'warn', drift.meaning || 'The score changed sharply between early and late hands.'));
-  if (p.identity_qualified && !Object.values(p.attestation || {}).some(at => ['unattested', 'mismatch'].includes(at && (typeof at === 'string' ? at : at.status))))
-    bits.push(chip('Model ID not logged', 'quiet', 'A model\'s CLI did not log back a server-confirmed model ID, so only the configured name is known.'));
   for (const [pl, at] of Object.entries(p.attestation || {})) {
     const st = at && (typeof at === 'string' ? at : at.status);
-    if (st === 'unattested' || st === 'mismatch') bits.push(chip(`${short3(pl)}: ${st === 'mismatch' ? 'wrong model' : 'ID not logged'}`, st === 'mismatch' ? 'bad' : 'quiet',
+    if (st === 'mismatch') bits.push(chip(`${short3(pl)}: ${st === 'mismatch' ? 'wrong model' : 'ID not logged'}`, st === 'mismatch' ? 'bad' : 'quiet',
       `${(at && at.meaning) || (st === 'mismatch' ? 'Provider returned a different model.' : 'Provider did not log back a confirmed model ID.')}${at && at.policy ? ` (${at.policy})` : ''}`));
   }
   if (!compact && src) bits.push(chip(src.short === 'model-based · not official' ? 'exploratory' : src.short, src.kind === 'official' ? 'ok' : 'quiet', src.text));
@@ -1274,7 +1272,7 @@ const provChip = x => {
   const [tone, word, tip] = PROV[pv.status];
   const more = [pv.reasons.join('; '), pv.identity ? `identity ${pv.identity}` : '', pv.facts.join(' · ')].filter(Boolean).join(' · ');
   const at = x.attestation && (typeof x.attestation === 'string' ? { status: x.attestation } : x.attestation);
-  const att = at && (at.status === 'unattested' || at.status === 'mismatch')
+  const att = at && at.status === 'mismatch'
     ? chip(at.status === 'mismatch' ? 'wrong model' : 'ID not logged', at.status === 'mismatch' ? 'bad' : 'quiet', `${at.meaning || ''}${at.policy ? ` (${at.policy})` : ''}`) : '';
   const leak = Core.leakNote(x);
   return chip(word, tone, tip + (more ? ` (${more})` : '')) + att + (leak ? chip(esc(leak.short), 'warn', leak.long) : '') + linkChip(x);

@@ -65,6 +65,17 @@ model = "gemini-4-neon-high"   # see `agy models`
 # base_url = "http://localhost:11434/v1"
 # model = "llama3.3"
 
+<<<<<<< HEAD
+# A model served on this Mac by Splash (`splash serve --model ...`): OpenAI-compatible, no API spend.
+# `effort` is sent as reasoning_effort; the key is read from Splash's own key file.
+# [players.inkling-2-mini-q4-high]
+# backend = "openai_compat"
+# base_url = "http://127.0.0.1:8000/v1"
+# api_key_file = "~/Library/Application Support/Splash/lan-api-key"
+# model = "unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M"
+# effort = "high"
+# timeout = 300
+=======
 # OpenCode's free models (`opencode models`): no sign-in, no cost, macOS only (the CLI runs in a sandbox with an
 # empty home folder). Unofficial: OpenCode doesn't name the model that answered, publishes no limits, and changes
 # this list often. `effort` is the model's own variant, so the levels differ: DeepSeek low/high/max, Beam and
@@ -103,6 +114,7 @@ model = "opencode/nemotron-3.5-lightning-free"
 label = "MiMo-V2.6-Flash Free · no reasoning levels"
 backend = "opencode"
 model = "opencode/mimo-v2.6-flash-free"
+>>>>>>> origin/main
 
 # Baseline bots: free, instant, and they anchor the scale.
 [players.gemini-4-hydrogen-high]
