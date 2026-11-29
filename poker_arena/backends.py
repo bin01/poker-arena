@@ -7,6 +7,8 @@ match costs nothing beyond the subscription:
     codex    Codex CLI (`codex exec`), ChatGPT Plus/Pro. The CLI keeps the conversation (exec resume).
     agy      Google Antigravity CLI (`agy -p`), Google account: Gemini models. The CLI keeps the conversation.
     gemini   Gemini CLI (`gemini -p`), for installs that still have it. Stateless: the transcript is re-sent.
+    opencode OpenCode CLI (`opencode run`), not signed in: its free models only, inside a macOS sandbox with an
+             empty home folder. The CLI keeps the conversation (--session).
     command  Any other CLI that reads a prompt on stdin and prints a reply (pi -p, ollama run, ...).
              Stateless.
 
@@ -27,7 +29,7 @@ one; its protocol says so, and the judge never counts such turns towards a decid
 preregistered it). Every reply also says who answered: `observed_models`, every model the backend's own output
 names as answering the turn (claude: each assistant message's model, with the init event's model as supplementary
 evidence that must agree; agy: each transcript step's; gemini: every model in its stats; openai_compat: the
-response's; codex and command: none), `observed_model` (the one model when they agree), `identity_reported` and
+response's; codex, opencode and command: none), `observed_model` (the one model when they agree), `identity_reported` and
 `identity_match` ('match' only when every named model is the requested one, by ratings.same_model; 'mismatch' when
 any is another; 'unattested' when none is named; the field every consumer judges identity by) and the older
 `identity` (only whether a model was named). `evidence(raw)` re-derives a call's text, tool use, models and audit
@@ -71,7 +73,11 @@ def _error_strings(ev) -> list[str]:
         return []
 
     def fields(d):
-        return [str(d[k]) for k in _ERROR_FIELDS if isinstance(d.get(k), (str, int)) and not isinstance(d.get(k), bool)]
+        out = [str(d[k]) for k in _ERROR_FIELDS if isinstance(d.get(k), (str, int)) and not isinstance(d.get(k), bool)]
+        ms = d.get('retryAfterMs')   # opencode: how long the limit lasts, in milliseconds
+        if isinstance(ms, (int, float)) and not isinstance(ms, bool) and ms > 0:
+            out.append(f'try again in {ms / 1000:.0f} seconds')
+        return out
     return fields(ev) + (fields(err) if isinstance(err, dict) else [err] if isinstance(err, str) else [])
 
 
@@ -449,11 +455,13 @@ class Backend:
             self.workdir = tempfile.mkdtemp(prefix='poker-arena-')
         return self.workdir
 
-    async def run(self, cmd: list[str], stdin: str | None = None, cwd: str | None = None) -> str:
+    async def run(self, cmd: list[str], stdin: str | None = None, cwd: str | None = None,
+                  wrap: list[str] | None = None, env: dict | None = None) -> str:
         """Run a CLI; its exit status, stdout and stderr are kept in last_call['raw'] even when it fails or
-        times out (what it printed before the kill)."""
+        times out (what it printed before the kill). `wrap` is a launcher the CLI runs under (a sandbox), given
+        its own arguments and then the CLI's resolved path and arguments; `env` replaces the whole environment."""
         self.last_call['argv'] = [('<system prompt>' if a == self.system else f'<{len(a)} chars>' if len(a) > 500
-                                   else a) for a in cmd]
+                                   else a) for a in [*(wrap or []), *cmd]]
         exe = shutil.which(cmd[0])
         if not exe:
             raise BackendError(f'{cmd[0]!r} is not installed or not on PATH')
@@ -467,7 +475,7 @@ class Backend:
         exe = art['path'] or exe
         workdir = cwd or self.folder()
         proc = await asyncio.create_subprocess_exec(
-            exe, *cmd[1:], cwd=workdir, stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
+            *(wrap or []), exe, *cmd[1:], cwd=workdir, env=env, stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
         self.last_call['launched'] = True
 
@@ -1015,6 +1023,152 @@ class GeminiCLI(Backend):
         return {'text': None if p['error'] else p['text'], 'tools': p['tools'], 'models': p['models'], 'audit': p['audit']}
 
 
+OPENCODE_DENY = ('shell', 'edit', 'read', 'glob', 'grep', 'webfetch', 'websearch', 'subagent', 'skill')
+OPENCODE_AGENT = ('---\ndescription: A player in a poker match. Answers with one JSON object.\nmode: primary\n'
+                  'permissions:\n' + ''.join(f'  - {{ action: {a}, resource: "*", effect: deny }}\n' for a in OPENCODE_DENY)
+                  + '---\n\n')
+OPENCODE_PROFILE = """(version 1)
+(allow default)
+(deny file-write*)
+(allow file-write* (subpath "{root}") (subpath "/dev"))
+(deny file-read* (subpath "{home}") (subpath "/Volumes"))
+(allow file-read-metadata (subpath "{home}"))
+(allow file-read* (subpath "{root}") (subpath "{cli}"))
+"""
+
+
+class OpenCodeCLI(Backend):
+    """OpenCode CLI (`opencode run`), not signed in: OpenCode's free models (`opencode/<name>-free`), which answer
+    only inside OpenCode itself and only to an agent that still has tools (an agent that denies every tool is
+    refused as over the free limit). So the tools stay and the CLI is caged instead:
+
+    - it runs under macOS `sandbox-exec`: no writes outside the seat's own folder, no reads of your home folder
+      or other volumes; the network stays open, since the model is reached over it;
+    - its home folder is a new empty one inside the seat's folder and its environment is emptied, so none of your
+      OpenCode settings, MCP servers, sign-ins or API keys reach it (a paid model could not be billed);
+    - `--standalone` gives it a private server, the process that runs tools, inside the same sandbox;
+    - the agent denies by name every tool that touches files, the shell, the web or other agents (OPENCODE_DENY);
+      `execute` (OpenCode's Code Mode) has to stay, since denying it is refused like denying everything;
+    - a turn that still tried a tool is rejected by the seat.
+
+    Only free models are accepted. The game's system prompt is the agent's (`.opencode/agents/poker.md`), later
+    turns continue the session by id, and `effort` picks the model's variant (`model#effort`). OpenCode's output
+    names no answering model, so identity is 'unattested'. Without `sandbox-exec` (not macOS) it refuses to run."""
+    stateful = True
+    exe = 'opencode'
+    SANDBOX = '/usr/bin/sandbox-exec'
+    TOOLS = ('macOS sandbox-exec (writes only in the seat folder, no reads of the home folder or other volumes), '
+             'empty home and environment, private server, agent denies: ' + ' '.join(OPENCODE_DENY))
+    PATH = '/usr/bin:/bin:/usr/sbin:/sbin'
+
+    def __init__(self, system, *, effort: str | None = None, **kw):
+        kw.setdefault('max_history_chars', 200_000)   # a rebuilt conversation goes in as one argument
+        super().__init__(system, **kw)
+        self.effort = effort
+        problem = self.model_problem(self.model)
+        if problem:
+            raise ValueError(f'opencode backend: {problem}')
+
+    @staticmethod
+    def model_problem(model) -> str | None:
+        """Why this backend won't run a model: None for one of OpenCode's free models."""
+        if not isinstance(model, str) or not re.fullmatch(r'opencode/[A-Za-z0-9._-]+-free', model):
+            return (f'model {model!r} is not one of OpenCode\'s free models (opencode/<name>-free, see '
+                    f'`opencode models`); this backend runs nothing that could cost money')
+        return None
+
+    def _cage(self, exe: str) -> tuple[list[str], dict, str]:
+        """(launcher, environment, working folder) for one run, with the seat's folders and sandbox profile made."""
+        if not os.path.exists(self.SANDBOX):
+            raise BackendError(f'{self.SANDBOX} not found: the opencode backend only runs inside the macOS sandbox, '
+                               f'because OpenCode\'s free models cannot be run without tools')
+        root = os.path.realpath(self.folder())
+        seat, home, tmp = (os.path.join(root, d) for d in ('seat', 'home', 'tmp'))
+        agent = os.path.join(seat, '.opencode', 'agents', 'poker.md')
+        if not os.path.exists(agent):
+            for d in (os.path.dirname(agent), home, tmp):
+                os.makedirs(d, exist_ok=True)
+            with open(agent, 'w') as f:
+                f.write(OPENCODE_AGENT + self.system + '\n')
+        profile = os.path.join(root, 'sandbox.sb')
+        with open(profile, 'w') as f:   # rewritten every run: the CLI may have moved (an update)
+            f.write(OPENCODE_PROFILE.format(root=root, home=os.path.realpath(os.path.expanduser('~')),
+                                            cli=os.path.dirname(os.path.realpath(exe))))
+        env = {'HOME': home, 'TMPDIR': tmp, 'PATH': self.PATH, 'TERM': 'dumb', 'OPENCODE_DISABLE_CLAUDE_CODE': '1',
+               'OPENCODE_DISABLE_AUTOUPDATE': '1'}
+        return [self.SANDBOX, '-f', profile], env, seat
+
+    async def _call(self, text):
+        exe = shutil.which('opencode')
+        if not exe:
+            raise BackendError("'opencode' is not installed or not on PATH")
+        wrap, env, seat = self._cage(exe)
+        cmd = ['opencode', 'run', '--standalone', '--archived', '--format', 'json', '--thinking', '--agent', 'poker',
+               '--model', self.model + (f'#{self.effort}' if self.effort else '')]
+        if self.session:
+            cmd += ['--session', self.session]
+        try:
+            out = await self.run(cmd + self.extra_args + ['--', text], cwd=seat, wrap=wrap, env=env)   # a turn can start with ---
+        except BackendError:   # opencode exits 1 on an error event: say what the event says
+            failed = self.parse((self.last_call.get('raw') or {}).get('stdout') or '')['failed']
+            if failed:
+                raise BackendError(f'opencode: {failed[:1500]}') from None
+            raise
+        p = self.parse(out)
+        self.session = p['session'] or self.session
+        if p['failed']:
+            raise BackendError(f'opencode: {p["failed"][:1500]}')
+        if p['text'] is None:
+            raise BackendError(f'opencode returned no message: {out.strip()[-1500:] or "(empty)"}')
+        meta = {'session': self.session, **_audit_of(p), **({'tool_use': p['tools']} if p['tools'] else {})}
+        return Reply(p['text'], '\n'.join(p['thinking']), p['usage'], meta=meta)
+
+    @staticmethod
+    def parse(out: str) -> dict:
+        """The JSON events of one `opencode run`: the last text part is the reply; every tool part is tool use."""
+        text, thinking, tools, usage, session, failed = None, [], [], {}, None, None
+        unreadable = [line for line in out.splitlines() if _unreadable(line)]
+        for line in out.splitlines():
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            session = ev.get('sessionID') or session
+            t, part = ev.get('type'), ev.get('part') if isinstance(ev.get('part'), dict) else {}
+            if t == 'error' or ev.get('error'):
+                failed = failed or json.dumps(ev.get('error') or ev)
+            elif t == 'text':
+                text = part.get('text') or ''
+            elif t == 'reasoning':
+                if part.get('text'):
+                    thinking.append(part['text'])
+            elif t == 'step_finish':
+                for k, v in (part.get('tokens') or {}).items():
+                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                        usage[k] = usage.get(k, 0) + v
+                if isinstance(part.get('cost'), (int, float)):
+                    usage['cost'] = usage.get('cost', 0) + part['cost']
+            elif t not in ('step_start',):   # tool_use, and any part this parser doesn't know: never a plain reply
+                state = part.get('state') if isinstance(part.get('state'), dict) else {}
+                tools.append({'type': str(t), 'name': part.get('tool'),
+                              'input': json.dumps(state.get('input'), default=str)[:500]})
+        return {'text': text, 'thinking': thinking, 'tools': tools, 'usage': usage, 'session': session,
+                'failed': failed, 'unreadable': unreadable}
+
+    @classmethod
+    def evidence(cls, raw):
+        if not isinstance(raw, dict) or not isinstance(raw.get('stdout'), str):
+            return None
+        p = cls.parse(raw['stdout'])
+        return {'text': None if p['failed'] else p['text'], 'tools': p['tools'], 'models': [],
+                'audit': _audit_of(p).get('audit', cls.AUDIT)}
+
+    def _session_from(self, stdout):
+        return _ids(stdout, 'sessionID')
+
+
 class CommandCLI(Backend):
     """Any CLI: `command` is a list of arguments ({model} is filled in); the full transcript goes to stdin
     and stdout is the reply. For example ["pi", "-p", "--model", "{model}"] or ["ollama", "run", "{model}"].
@@ -1093,7 +1247,8 @@ class OpenAICompat(Backend):
         return {'text': p['text'], 'tools': p['tools'], 'models': p['models'], 'audit': cls.AUDIT}
 
 
-BACKENDS = {'claude': ClaudeCLI, 'codex': CodexCLI, 'agy': AgyCLI, 'gemini': GeminiCLI, 'command': CommandCLI,
+BACKENDS = {'claude': ClaudeCLI, 'codex': CodexCLI, 'agy': AgyCLI, 'gemini': GeminiCLI, 'opencode': OpenCodeCLI,
+            'command': CommandCLI,
             'openai_compat': OpenAICompat}
 
 

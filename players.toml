@@ -4,6 +4,7 @@
 #   codex   -> Codex CLI (`codex login`), ChatGPT Plus/Pro
 #   agy     -> Google Antigravity CLI (Gemini models, Google account)
 #   gemini  -> Gemini CLI, where still installed
+#   opencode -> OpenCode CLI, not signed in: its free models only, caged in a macOS sandbox (unofficial runs)
 #   command -> any CLI that reads a prompt on stdin, e.g. pi or ollama
 # A model player is a model at a reasoning level. Always set `model`: without it a CLI uses whatever default
 # your own settings have. `effort` is the reasoning level (claude, codex and agy); it defaults to "high", and
@@ -64,6 +65,7 @@ model = "gemini-4-neon-high"   # see `agy models`
 # base_url = "http://localhost:11434/v1"
 # model = "llama3.3"
 
+<<<<<<< HEAD
 # A model served on this Mac by Splash (`splash serve --model ...`): OpenAI-compatible, no API spend.
 # `effort` is sent as reasoning_effort; the key is read from Splash's own key file.
 # [players.inkling-2-mini-q4-high]
@@ -73,6 +75,46 @@ model = "gemini-4-neon-high"   # see `agy models`
 # model = "unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M"
 # effort = "high"
 # timeout = 300
+=======
+# OpenCode's free models (`opencode models`): no sign-in, no cost, macOS only (the CLI runs in a sandbox with an
+# empty home folder). Unofficial: OpenCode doesn't name the model that answered, publishes no limits, and changes
+# this list often. `effort` is the model's own variant, so the levels differ: DeepSeek low/high/max, Beam and
+# Flint low..max, Nemotron Super VL none..xhigh; MiMo and Nemotron Lightning have no levels (leave `effort` out).
+# Check each with `python -m poker_arena doctor <id>` first: a model that reaches for tools there will lose turns.
+[players.deepseek-v4-1-flash-free-high]
+label = "DeepSeek V4.1 Flash Free · High"
+backend = "opencode"
+model = "opencode/deepseek-v4.1-flash-free"
+effort = "high"
+
+[players.beam-free-high]
+label = "Beam Free · High"
+backend = "opencode"
+model = "opencode/beam-free"
+effort = "high"
+
+[players.flint-40b-free-high]
+label = "Flint 40B Free · High"
+backend = "opencode"
+model = "opencode/flint-40b-free"
+effort = "high"
+
+[players.nemotron-3-5-super-vl-free-high]
+label = "Nemotron 3.5 Super VL Free · High"
+backend = "opencode"
+model = "opencode/nemotron-3.5-super-vl-free"
+effort = "high"
+
+[players.nemotron-3-5-lightning-free]
+label = "Nemotron 3.5 Lightning Free · no reasoning levels"
+backend = "opencode"
+model = "opencode/nemotron-3.5-lightning-free"
+
+[players.mimo-v2-6-flash-free]
+label = "MiMo-V2.6-Flash Free · no reasoning levels"
+backend = "opencode"
+model = "opencode/mimo-v2.6-flash-free"
+>>>>>>> origin/main
 
 # Baseline bots: free, instant, and they anchor the scale.
 [players.gemini-4-hydrogen-high]

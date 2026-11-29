@@ -72,6 +72,7 @@ Players are defined as `[players.<id>]` entries in [`players.toml`](players.toml
 | `claude` | `claude -p` (Claude Pro / Max) | Stateful (`--resume`), tools off, isolated empty workdir |
 | `codex` | `codex exec` (ChatGPT Plus / Pro) | Stateful (`exec resume`), read-only sandbox, isolated empty workdir |
 | `agy` | `agy -p` (Google Antigravity / Gemini) | Stateful (`--conversation`), tool-less agent, isolated empty workdir |
+| `opencode` | `opencode run` (OpenCode's free models, no sign-in) | Stateful (`--session`), macOS sandbox with an empty home folder, risky tools denied; free models only, unofficial runs |
 
 ---
 
