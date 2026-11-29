@@ -1041,10 +1041,18 @@ class CommandCLI(Backend):
 class OpenAICompat(Backend):
     """An OpenAI-compatible chat completions endpoint (OpenRouter, Ollama, LM Studio, vLLM...)."""
 
-    def __init__(self, system, *, base_url='https://openrouter.ai/api/v1', api_key_env='OPENROUTER_API_KEY', **kw):
+    def __init__(self, system, *, base_url='https://openrouter.ai/api/v1', api_key_env='OPENROUTER_API_KEY',
+                 api_key_file: str | None = None, effort: str | None = None, **kw):
         super().__init__(system, **kw)
         self.url = base_url.rstrip('/') + '/chat/completions'
+        self.effort = effort   # sent as `reasoning_effort` when set (local servers such as Splash honour it)
         self.key = os.environ.get(api_key_env, '')
+        if not self.key and api_key_file:   # a local server's own key file, e.g. Splash's lan-api-key
+            try:
+                with open(os.path.expanduser(api_key_file)) as f:
+                    self.key = f.read().strip()
+            except OSError:
+                self.key = ''
 
     def _post(self, body):
         req = urllib.request.Request(self.url, data=json.dumps(body).encode(), method='POST', headers={
@@ -1062,7 +1070,8 @@ class OpenAICompat(Backend):
         for u, a in self.turns[-200:]:
             messages += [{'role': 'user', 'content': u}, {'role': 'assistant', 'content': a}]
         messages.append({'role': 'user', 'content': text})
-        raw = await asyncio.to_thread(self._post, {'model': self.model, 'messages': messages})
+        body = {'model': self.model, 'messages': messages, **({'reasoning_effort': self.effort} if self.effort else {})}
+        raw = await asyncio.to_thread(self._post, body)
         self.last_call['raw'] = {'response': raw}
         p = self.parse(raw)
         return Reply(p['text'], p['thinking'], raw.get('usage') or {},
@@ -1072,7 +1081,8 @@ class OpenAICompat(Backend):
     def parse(raw: dict) -> dict:
         msg = ((raw.get('choices') or [{}])[0]).get('message') or {}
         tools = [{'type': 'tool_call', 'name': (c.get('function') or {}).get('name')} for c in msg.get('tool_calls') or []]
-        return {'text': msg.get('content') or '', 'thinking': msg.get('reasoning') or '', 'tools': tools,
+        return {'text': msg.get('content') or '', 'thinking': msg.get('reasoning') or msg.get('reasoning_content') or '',
+                'tools': tools,
                 'models': [raw['model']] if raw.get('model') else []}
 
     @classmethod

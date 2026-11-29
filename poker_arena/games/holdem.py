@@ -457,9 +457,8 @@ class Holdem(Game):
     def response_schema(self):
         return {
             'type': 'object', 'additionalProperties': False,
-            'required': ['reasoning', 'action', 'amount', 'say', 'notes'],
+            'required': ['action', 'amount', 'say', 'notes'],
             'properties': {
-                'reasoning': {'type': 'string'},
                 'action': {'type': 'string', 'enum': ACTIONS},
                 'amount': {'anyOf': [{'type': 'integer'}, {'type': 'null'}]},
                 'say': {'type': 'string'},
@@ -482,12 +481,12 @@ THE TABLE
 - {opp} is another AI player. You will play the whole match against them, so you can learn their tendencies and they can learn yours.
 - Each turn you get everything that happened since your last turn, then a short summary of the hand so far and your legal options.
 - Table talk: anything you put in "say" is heard by {opp} along with your action. You can talk, needle, bluff or stay quiet. Keep it short (under 40 words), or "" to say nothing.
-- Your "reasoning" and "notes" are private: {opp} never sees them.
+- Your "notes" are private: {opp} never sees them.
 - Notes are your notebook for the match: write what you have learned about {opp}'s play that you want to remember (for example how often they bluff, how they size bets, how they react to aggression). What you write replaces your previous notes, and your latest notes are shown to you at the start of every hand. Use null to keep them as they are.
 
 YOUR RESPONSE
 Reply with only a JSON object (no code fence, no other text):
-{{"reasoning": "your private thinking about this decision, brief", "action": "fold" | "check" | "call" | "raise" | "all_in", "amount": the total you are betting this street when you raise or bet (an integer), otherwise null, "say": "table talk" or "", "notes": "your updated notes" or null}}
+{{"action": "fold" | "check" | "call" | "raise" | "all_in", "amount": the total you are betting this street when you raise or bet (an integer), otherwise null, "say": "table talk" or "", "notes": "your updated notes" or null}}
 To bet when nobody has bet yet, use "raise" with the amount of your bet."""
 
 

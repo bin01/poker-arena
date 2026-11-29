@@ -375,3 +375,29 @@ class TestAttempts(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_openai_compat_local_server_options(tmp_path, monkeypatch):
+    """A local OpenAI-compatible server (e.g. Splash): the key can come from a file, `effort` is sent as
+    reasoning_effort, and the server's `reasoning_content` is kept as the turn's thinking."""
+    import asyncio
+    from poker_arena.backends import OpenAICompat
+    key = tmp_path / 'key'
+    key.write_text('local-test-key\n')
+    monkeypatch.delenv('NO_SUCH_KEY_ENV', raising=False)
+    be = OpenAICompat('sys', model='m', base_url='http://127.0.0.1:1/v1', api_key_env='NO_SUCH_KEY_ENV',
+                      api_key_file=str(key), effort='high')
+    assert be.key == 'local-test-key'
+    assert 'key' not in be.describe() and be.describe()['effort'] == 'high'
+    sent = []
+    def post(body):
+        sent.append(body)
+        return {'model': 'm', 'choices': [{'message': {'content': '{"action": "fold"}', 'reasoning_content': 'weak'}}]}
+    be._post = post
+    reply = asyncio.run(be._call('go'))
+    assert sent[0]['reasoning_effort'] == 'high'
+    assert (reply.text, reply.thinking) == ('{"action": "fold"}', 'weak')
+    plain = OpenAICompat('sys', model='m', api_key_env='NO_SUCH_KEY_ENV', api_key_file=str(tmp_path / 'missing'))
+    plain._post = post
+    asyncio.run(plain._call('go'))
+    assert plain.key == '' and 'reasoning_effort' not in sent[1]
